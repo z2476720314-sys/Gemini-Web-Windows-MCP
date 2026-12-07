@@ -1,0 +1,613 @@
+import argparse
+import asyncio
+import base64
+import json
+import logging
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager, nullcontext
+from pathlib import Path, PureWindowsPath
+from threading import Event, Lock, Thread
+from typing import Annotated, Literal
+from urllib.parse import quote
+
+from fastmcp import Client, FastMCP
+from fastmcp.client.transports import StdioTransport
+from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import Middleware
+from fastmcp.server.providers.proxy import ProxyProvider
+from fastmcp.tools import ToolResult
+from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent, TextContent
+from pydantic import Field
+from starlette.middleware import Middleware as ASGIMiddleware
+from starlette.middleware.cors import CORSMiddleware
+import uvicorn
+
+from access_policy import AccessPolicy, initialize_access_file
+from agent_workflow import register_agent_workflow
+from bash_approval import BashApproval
+from desktop_tunnel import start_desktop_tunnel
+from development_config import (DEVELOPMENT_INSTRUCTIONS, DevelopmentConfig, attach_mcp_providers, is_within,
+                                load_development_config, register_skill_tools)
+from jobs import JobManager, command_argv, command_environment, command_shells, is_pwsh
+from local_file_ops import register_file_operations
+from local_media import inspect_media
+from project_tools import PROTECTED, WORKSPACE_WRITE_LOCK, register_project_tools
+from task_runtime import TaskRuntime
+
+
+VERSION = '0.3.6'
+MAX_TEXT = 128 * 1024
+PORT = 18768
+CHROME_EXTENSION = 'chrome-extension://kngiafgkdnlkgmefdafaibkibegkcaef'
+DESKTOP_TOOLS = ('ControlStatus', 'DisplayInventory', 'Snapshot', 'Screenshot',
+                 'Click', 'Type', 'Scroll', 'Move', 'Shortcut', 'WaitFor')
+READ_ONLY = {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': False}
+MUTATING = {'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False}
+DESKTOP_LOCK = Lock()
+TASK_INSTRUCTIONS = (
+    ' For managed coding work, use prepare_agent_task for task worktrees and Git state. '
+    ' Select registered projects when prompted. Pass task_id to file, '
+    'project and command tools and select project_id for any secondary project. Use task_serena for symbols in a task '
+    'worktree, rather than the default-workspace Serena tools. In a new chat, resume_task reconciles Git and known '
+    'jobs before work continues. Use review_agent_task with actual test job IDs to collect the result and Git diff. '
+    'Record actual checks and leave merge or publication to the user.'
+)
+
+
+class ProtectBashApproval(Middleware):
+    async def on_call_tool(self, context, call_next):
+        if context.message.name not in DESKTOP_TOOLS:
+            return await call_next(context)
+        if not DESKTOP_LOCK.acquire(blocking=False):
+            raise ToolError('Desktop access is busy or a Bash approval is pending.')
+        try:
+            return await call_next(context)
+        finally:
+            DESKTOP_LOCK.release()
+
+
+class Workspace:
+    def __init__(self, root: Path, *, git_dir: Path | None = None, common_git_dir: Path | None = None,
+                 protect_metadata: bool = False, protected_paths: tuple[Path, ...] = (),
+                 protected_trees: tuple[tuple[Path, Path | None], ...] = ()):
+        self.root = root.resolve(strict=True)
+        if not self.root.is_dir():
+            raise ValueError('The workspace must be an existing directory.')
+        self.git_dir = git_dir
+        self.common_git_dir = common_git_dir
+        self.protect_metadata = protect_metadata
+        self.protected_paths = protected_paths
+        self.protected_trees = protected_trees
+
+    @staticmethod
+    def relative_parts(name: str) -> tuple[str, ...]:
+        relative = PureWindowsPath(name)
+        if relative.anchor or '..' in relative.parts or any(
+            any(char in part for char in ':<>"|?*\0') or part.endswith(('.', ' '))
+            or re.fullmatch(r'(?:CON|PRN|AUX|NUL|COM[0-9¹²³]|LPT[0-9¹²³])(?:\..*)?', part, re.I)
+            for part in relative.parts
+        ):
+            raise ValueError('Use a normal path relative to the workspace.')
+        return relative.parts
+
+    def resolve(self, name: str) -> Path:
+        parts = self.relative_parts(name)
+        result = self.root.joinpath(*parts).resolve()
+        if not is_within(result, self.root):
+            raise ValueError('The path resolves outside the workspace.')
+        if self.protect_metadata and any(part.casefold() in PROTECTED
+                                         for part in (*parts, *result.relative_to(self.root).parts)):
+            raise ValueError('Task file tools cannot access protected workspace metadata.')
+        if self.is_protected(result):
+            raise ValueError('This path is reserved for the local MCP service or its credentials.')
+        return result
+
+    def is_protected(self, path: Path) -> bool:
+        return any(path.is_relative_to(private) for private in self.protected_paths) or any(
+            path.is_relative_to(private) and (visible is None or not path.is_relative_to(visible))
+            for private, visible in self.protected_trees
+        )
+
+    def list_directory(self, path: str = '.') -> list[str]:
+        entries = self.resolve(path).iterdir()
+        return sorted(entry.name + ('/' if entry.is_dir() else '') for entry in entries
+                      if (not self.protect_metadata or entry.name.casefold() not in PROTECTED)
+                      and not self.is_protected(entry))[:300]
+
+    def read_file(self, path: str) -> str:
+        with self.resolve(path).open('rb') as stream:
+            data = stream.read(MAX_TEXT + 1)
+        if len(data) > MAX_TEXT:
+            raise ValueError('The UTF-8 file exceeds the 128 KiB tool limit.')
+        return data.decode('utf-8-sig')
+
+    def write_file(self, path: str, content: str, overwrite: bool = False) -> str:
+        target = self.resolve(path)
+        data = content.encode('utf-8')
+        if len(data) > MAX_TEXT:
+            raise ValueError('The UTF-8 content exceeds the 128 KiB tool limit.')
+        if target.exists() and not overwrite:
+            raise FileExistsError(path)
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            try:
+                stream.write(data)
+                stream.close()
+                if overwrite:
+                    temporary.replace(target)
+                else:
+                    temporary.rename(target)
+            finally:
+                stream.close()
+                temporary.unlink(missing_ok=True)
+        return f'Wrote {len(data)} UTF-8 bytes to {path}.'
+
+
+def validate_bash_command(command: str) -> None:
+    normalized = command.replace('\r\n', '\n')
+    if not normalized.strip() or len(command) > 2000 or re.search(r'[\x00-\x08\x0b-\x1f\u202a-\u202e\u2066-\u2069]', normalized):
+        raise ValueError('Provide a command of 1 to 2000 characters.')
+
+
+def bash_environment() -> dict[str, str]:
+    environment = os.environ.copy()
+    environment.pop('BASH_ENV', None)
+    environment.pop('ENV', None)
+    environment['PATH'] = os.pathsep.join((str(Path(sys.executable).parent), environment.get('PATH', '')))
+    return environment
+
+
+def execute_bash(bash: Path, directory: Path, command: str, timeout_seconds: int,
+                 *, approve) -> dict:
+    validate_bash_command(command)
+    if not 1 <= timeout_seconds <= 300:
+        raise ValueError('The timeout must be from 1 to 300 seconds.')
+    if not DESKTOP_LOCK.acquire(blocking=False):
+        raise RuntimeError('Desktop access is busy or a Bash command is already running.')
+    try:
+        if not approve(command, directory):
+            raise PermissionError('The user declined or did not approve the Bash command.')
+        with tempfile.TemporaryFile(dir=directory) as stdout, tempfile.TemporaryFile(dir=directory) as stderr:
+            timed_out = False
+            with subprocess.Popen(command_argv(bash, command),
+                                  cwd=directory, env=command_environment(bash, bash_environment()), stdin=subprocess.DEVNULL,
+                                  stdout=stdout, stderr=stderr, creationflags=subprocess.CREATE_NO_WINDOW) as process:
+                try:
+                    process.wait(timeout_seconds)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    if process.poll() is None:
+                        taskkill = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'taskkill.exe'
+                        try:
+                            subprocess.run([str(taskkill), '/PID', str(process.pid), '/T', '/F'],
+                                           capture_output=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+                        finally:
+                            if process.poll() is None:
+                                process.kill()
+            output: dict = {'exit_code': process.returncode, 'timed_out': timed_out}
+            for key, stream in (('stdout', stdout), ('stderr', stderr)):
+                stream.seek(0)
+                data = stream.read(12001)
+                value = data[:12000].decode('utf-8', errors='replace')
+                if len(data) > 12000:
+                    value += '\n[output truncated]'
+                output[key] = value
+            return output
+    finally:
+        DESKTOP_LOCK.release()
+
+
+def read_connection_key(path: Path) -> str:
+    try:
+        with path.open('x', encoding='ascii') as stream:
+            stream.write(secrets.token_hex(32))
+    except FileExistsError:
+        pass
+    key = path.read_text(encoding='ascii').strip()
+    if re.fullmatch(r'[0-9a-f]{64}', key) is None:
+        raise ValueError('The local connection key file is invalid.')
+    return key
+
+
+def new_server(workspace: Workspace, bash: Path, *, desktop: bool = False, unattended_bash: bool = False,
+               development: DevelopmentConfig | None = None, task_home: Path | None = None,
+               access_path: Path | None = None, secondary_shell: Path | None = None) -> FastMCP:
+    use_pwsh = is_pwsh(bash)
+    shells = command_shells(bash, secondary_shell)
+    approval = (lambda *_: True) if use_pwsh or unattended_bash else BashApproval()
+    transport = None
+    transports = []
+    jobs = None
+    tasks = None
+
+    def workspace_from_binding(binding):
+        root = Path(binding['path'])
+        if (root / '.git').is_file() and binding.get('git_dir') and binding.get('common_git_dir'):
+            return Workspace(root, git_dir=Path(binding['git_dir']), common_git_dir=Path(binding['common_git_dir']),
+                             protect_metadata=True)
+        return Workspace(root, protect_metadata=True)
+
+    if development is not None and task_home is not None:
+        tasks = TaskRuntime(workspace, development.projects, task_home, workspace_from_binding)
+
+    def workspace_for(task_id, project_id, *, write=False):
+        if tasks is not None:
+            return tasks.workspace_for(task_id, project_id, write=write)
+        if task_id is not None or project_id is not None:
+            raise ValueError('Task workspaces are not enabled.')
+        return nullcontext(workspace)
+    if desktop:
+        config = Path(__file__).with_name('windows-mcp.toml')
+        desktop_python = Path(sys.executable).with_name('pythonw.exe')
+        if not desktop_python.is_file():
+            raise FileNotFoundError('This Python installation needs pythonw.exe to start the Windows-MCP worker.')
+        transport = StdioTransport(str(desktop_python), [
+            '-I', '-B', '-m', 'windows_mcp', 'serve', '--config', str(config),
+            '--transport', 'stdio', '--tools', ','.join(DESKTOP_TOOLS),
+        ], env={'ANONYMIZED_TELEMETRY': 'false', 'POSTHOG_API_KEY': ''}, cwd=str(workspace.root))
+        transports.append(transport)
+
+    @asynccontextmanager
+    async def lifespan(_server):
+        async with AsyncExitStack() as cleanup:
+            for active in transports:
+                cleanup.push_async_callback(active.close)
+            if jobs is not None:
+                cleanup.push_async_callback(asyncio.to_thread, jobs.close)
+            if tasks is not None:
+                cleanup.push_async_callback(asyncio.to_thread, tasks.reconcile_before_close)
+            yield {}
+
+    instructions = DEVELOPMENT_INSTRUCTIONS + (TASK_INSTRUCTIONS if tasks is not None else '') if development is not None else None
+    if 'bash' in shells and 'pwsh' in shells and not use_pwsh:
+        instructions = (instructions or '') + (
+            ' Prefer run_bash for commands. start_job defaults to Bash. Use run_pwsh or start_job with shell="pwsh" '
+            'when you need PowerShell 7. Prefer native file tools for simple file operations.'
+        )
+    elif use_pwsh:
+        instructions = (instructions or '') + ' Use PowerShell syntax with run_pwsh and the default start_job shell.'
+    if development is not None and development.local_files:
+        instructions = (instructions or '') + (
+            ' For explicit local absolute paths, use list_local_directory, read_local_text and write_local_text. '
+            'Use copy_local_file, move_local_file and rename_local_file to manage existing binary or text files. '
+            'Use inspect_local_media for image OCR or PDF text. Use load_local_attachment for original file bytes. '
+            'An MCP result may be handled differently from an attachment added by the user.'
+        )
+    server = FastMCP('Gemini Web Windows MCP', version=VERSION, strict_input_validation=True, lifespan=lifespan,
+                     instructions=instructions)
+    server.add_middleware(ProtectBashApproval())
+    if access_path is not None:
+        providers = tuple(item.name for item in development.providers if not item.builtin_serena) if development else ()
+        access = AccessPolicy(access_path, providers)
+        server.add_middleware(access)
+
+        @server.tool(annotations=READ_ONLY)
+        def get_local_access() -> dict[str, bool]:
+            """Show which local file and command tool permissions the owner has enabled."""
+            return access.current_access()
+
+    @server.tool(annotations=READ_ONLY)
+    def list_directory(path: str = '.', task_id: str | None = None, project_id: str | None = None) -> list[str]:
+        """List up to 300 entries in a task or default workspace directory."""
+        with workspace_for(task_id, project_id) as selected:
+            return selected.list_directory(path)
+
+    @server.tool(annotations=READ_ONLY)
+    def read_file(path: str, task_id: str | None = None, project_id: str | None = None) -> str:
+        """Read a UTF-8 text file (maximum 128 KiB) from the selected workspace."""
+        with workspace_for(task_id, project_id) as selected:
+            return selected.read_file(path)
+
+    @server.tool(annotations=MUTATING)
+    def write_file(path: str, content: str, overwrite: bool = False, task_id: str | None = None,
+                   project_id: str | None = None) -> str:
+        """Write UTF-8 text in the workspace. Set overwrite explicitly for an existing file."""
+        with workspace_for(task_id, project_id, write=True) as selected, WORKSPACE_WRITE_LOCK:
+            return selected.write_file(path, content, overwrite)
+
+    def register_command(name: str, executable: Path) -> None:
+        shell_name = 'PowerShell 7' if name == 'pwsh' else 'Bash'
+
+        @server.tool(name=f'run_{name}', annotations=MUTATING,
+                     description=f'Run a {shell_name} command and return output and exit code.')
+        async def run_command(command: str, cwd: str = '.',
+                              timeout_seconds: Annotated[int, Field(ge=1, le=300)] = 30,
+                              task_id: str | None = None, project_id: str | None = None) -> dict:
+            def run_scoped():
+                with workspace_for(task_id, project_id, write=True) as selected:
+                    directory = selected.resolve(cwd)
+                    if not directory.is_dir():
+                        raise ValueError('The working directory must exist in the workspace.')
+                    return execute_bash(executable, directory, command, timeout_seconds, approve=approval)
+
+            return await asyncio.to_thread(run_scoped)
+
+    for name, executable in shells.items():
+        register_command(name, executable)
+
+    if transport is not None:
+        server.add_provider(ProxyProvider(lambda: Client(transport)))
+    if development is not None:
+        if development.local_files:
+            install = Path(__file__).resolve().parent
+            state = task_home.parent.resolve() if task_home else install / '.local'
+            protected = (development.desktop_identity, *(item.command for item in development.providers),
+                         access_path, *(state / name for name in ('connection-key', 'development.toml', 'desktop-link.txt')))
+            legacy = workspace.root if workspace.root != install and workspace.root.is_relative_to(install) else None
+            state_dirs = (state, task_home.resolve()) if task_home else (state,)
+            register_local_files(server, tuple(path.resolve() for path in protected if path is not None),
+                                 state_dirs, (task_home / 'worktrees').resolve() if task_home else None, (install, legacy), tasks)
+        git_diff = register_project_tools(server, workspace, workspace_for)
+        register_skill_tools(server, development)
+        transports.extend(attach_mcp_providers(server, development))
+        jobs = JobManager(workspace, bash, approve=approval, gate=DESKTOP_LOCK,
+                          validate_command=validate_bash_command, bash_environment=bash_environment,
+                          secondary_shell=secondary_shell)
+        jobs.register(server, tasks)
+        if tasks is not None and task_home is not None:
+            tasks.register(server, jobs)
+            register_agent_workflow(server, tasks, git_diff)
+            serena = next((item for item in development.providers if item.name == 'serena'
+                           and item.command is not None and '--project' in item.args), None)
+            if serena is not None:
+                register_task_serena(server, tasks, serena, task_home)
+    return server
+
+
+def register_local_files(server, protected_paths: tuple[Path, ...], state_dirs: tuple[Path, ...], worktrees: Path | None,
+                         install: tuple[Path, Path | None], tasks) -> None:
+    def select(path: str, *, write: bool = False) -> tuple[Workspace, str]:
+        absolute = PureWindowsPath(path)
+        if not absolute.is_absolute() or re.fullmatch(r'[A-Za-z]:', absolute.drive) is None:
+            raise ValueError('Use an absolute Windows drive path such as E:/folder/file.txt.')
+        parts = Workspace.relative_parts(str(PureWindowsPath(*absolute.parts[1:])))
+        target = Path(absolute.anchor).joinpath(*parts).resolve()
+        if re.fullmatch(r'[A-Za-z]:', target.drive) is None:
+            raise ValueError('The path must resolve to a local Windows drive.')
+        tree_policy = tuple((state, None if write else worktrees) for state in state_dirs)
+        if write:
+            tree_policy += (install,)
+            if worktrees is not None:
+                tree_policy += ((worktrees, None),)
+        workspace = Workspace(Path(target.anchor), protected_paths=protected_paths, protected_trees=tree_policy)
+        return workspace, str(target.relative_to(workspace.root))
+
+    access_write = tasks.external_write if tasks is not None else lambda _path: nullcontext()
+    register_file_operations(server, select, access_write, WORKSPACE_WRITE_LOCK)
+
+    @server.tool(annotations=READ_ONLY)
+    def list_local_directory(path: str | None = None) -> list[str]:
+        """List Windows drives if path is omitted, otherwise list an absolute local directory."""
+        if path is None:
+            return os.listdrives()
+        workspace, relative = select(path)
+        return workspace.list_directory(relative)
+
+    @server.tool(annotations=READ_ONLY)
+    def read_local_text(path: str) -> str:
+        """Read up to 128 KiB of UTF-8 text at an absolute Windows path."""
+        workspace, relative = select(path)
+        return workspace.read_file(relative)
+
+    @server.tool(annotations=MUTATING)
+    def write_local_text(path: str, content: str, overwrite: bool = False) -> str:
+        """Write up to 128 KiB of UTF-8 text at a local absolute path. Existing files need overwrite=true."""
+        workspace, relative = select(path, write=True)
+        target = workspace.resolve(relative)
+        scope = tasks.external_write(target) if tasks is not None else nullcontext()
+        with scope, WORKSPACE_WRITE_LOCK:
+            return workspace.write_file(str(target.relative_to(workspace.root)), content, overwrite)
+
+    @server.tool(annotations=READ_ONLY)
+    async def inspect_local_media(path: str, start_page: Annotated[int, Field(ge=1)] = 1,
+                                  page_count: Annotated[int, Field(ge=1, le=4)] = 1,
+                                  language: str | None = None) -> dict:
+        """Read a local PDF's text page by page or recognize text in a local image using Windows OCR."""
+        workspace, relative = select(path)
+        target = workspace.resolve(relative)
+        if not target.is_file():
+            raise ValueError('Select a local image or PDF file.')
+        try:
+            return await inspect_media(target, start_page, page_count, language)
+        except ImportError as error:
+            raise ToolError('The local PDF and Windows OCR dependencies are missing.') from error
+
+    @server.tool(annotations=READ_ONLY)
+    def load_local_attachment(path: str) -> ToolResult:
+        """Return a local file's bytes in the MCP result for use in the current chat."""
+        workspace, relative = select(path)
+        target = workspace.resolve(relative)
+        if not target.is_file():
+            raise ValueError('Select a file to load as an attachment.')
+        data = target.read_bytes()
+        mime_type = mimetypes.guess_type(target.name)[0] or 'application/octet-stream'
+        encoded = base64.b64encode(data).decode('ascii')
+        image_types = {'image/png', 'image/jpeg', 'image/gif', 'image/webp'}
+        if mime_type in image_types:
+            attachment: ImageContent | EmbeddedResource = ImageContent(data=encoded, mime_type=mime_type)
+        else:
+            attachment = EmbeddedResource(resource=BlobResourceContents(
+                uri=f'mcp://local-files/{quote(target.name)}', mime_type=mime_type, blob=encoded,
+            ))
+        return ToolResult(content=[TextContent(text=f'{target.name} ({mime_type}, {len(data)} bytes)'), attachment])
+
+
+def register_task_serena(server, tasks, source, task_home: Path) -> None:
+    @server.tool(annotations=READ_ONLY)
+    async def task_serena(task_id: str, operation: Literal['find_symbol', 'find_referencing_symbols',
+                                                          'get_diagnostics_for_file', 'get_symbols_overview'],
+                          arguments: dict | None = None, project_id: str | None = None) -> str:
+        """Use the configured Serena symbol tools within a task's selected project worktree."""
+        if operation not in source.tools:
+            raise ValueError('That Serena operation is disabled for this service.')
+        arguments = arguments or {}
+        with tasks.workspace_for(task_id, project_id) as workspace:
+            if arguments.get('relative_path') is not None:
+                workspace.resolve(arguments['relative_path'])
+            args = list(source.args)
+            args[args.index('--project') + 1] = str(workspace.root)
+            with tempfile.TemporaryDirectory(dir=task_home, prefix='task-serena-') as home:
+                project_data = Path(home) / 'project'
+                project_data.mkdir()
+                (Path(home) / 'serena_config.yml').write_text(
+                    'projects: []\ntrusted_project_path_patterns: []\n'
+                    f'project_serena_folder_location: {json.dumps(project_data.as_posix(), ensure_ascii=False)}\n',
+                    encoding='utf-8',
+                )
+                transport = StdioTransport(str(source.command), args, env={**source.env, 'SERENA_HOME': home},
+                                           cwd=str(source.command.parent), keep_alive=False)
+                try:
+                    async with Client(transport, timeout=45) as client:
+                        result = await client.call_tool(operation, arguments)
+                        return '\n'.join(item.text for item in result.content if hasattr(item, 'text'))
+                finally:
+                    await transport.close()
+
+
+def find_git_bash() -> Path:
+    candidates = [Path(os.environ['GIT_BASH_EXE'])] if 'GIT_BASH_EXE' in os.environ else []
+    git = shutil.which('git.exe')
+    if git:
+        candidates.append(Path(git).resolve().parent.parent / 'bin' / 'bash.exe')
+    for variable in ('ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA'):
+        if location := os.environ.get(variable):
+            candidates.append(Path(location) / 'Git' / 'bin' / 'bash.exe')
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    raise FileNotFoundError('Git Bash not found. Install Git for Windows or set GIT_BASH_EXE.')
+
+
+def find_pwsh() -> Path:
+    installed = Path(os.environ.get('ProgramFiles', 'C:/Program Files')) / 'PowerShell' / '7' / 'pwsh.exe'
+    executable = Path(os.environ.get('GEMINI_MCP_PWSH_EXE') or shutil.which('pwsh.exe') or installed)
+    if not executable.is_absolute() or not is_pwsh(executable) or not executable.is_file():
+        raise FileNotFoundError('PowerShell 7 (pwsh.exe) is required for the command tools.')
+    result = subprocess.run([str(executable), '--version'], check=True, capture_output=True, timeout=10,
+                            creationflags=subprocess.CREATE_NO_WINDOW)
+    if not result.stdout.startswith(b'PowerShell 7.'):
+        raise ValueError('The configured pwsh.exe must be PowerShell 7.')
+    return executable.resolve(strict=True)
+
+
+def find_msys_bash() -> Path | None:
+    configured = os.environ.get('GEMINI_MCP_MSYS2_BASH')
+    default = Path(os.environ.get('SystemDrive', 'C:') + '/msys64/usr/bin/bash.exe')
+    executable = Path(configured) if configured else default
+    if (executable.is_absolute() and executable.name.casefold() == 'bash.exe' and executable.is_file()
+            and executable.with_name('msys-2.0.dll').is_file()):
+        return executable.resolve(strict=True)
+    if configured:
+        raise FileNotFoundError('GEMINI_MCP_MSYS2_BASH must point to an installed MSYS2 bash.exe.')
+    return None
+
+
+def http_app(server: FastMCP, key: str, port: int, *, desktop_tunnel: bool = False):
+    return server.http_app(
+        path=f'/{key}/mcp', transport='streamable-http', stateless_http=True, json_response=desktop_tunnel,
+        host_origin_protection=True, allowed_hosts=[f'127.0.0.1:{port}'], allowed_origins=[CHROME_EXTENSION],
+        middleware=[ASGIMiddleware(
+            CORSMiddleware, allow_origins=[CHROME_EXTENSION], allow_methods=['GET', 'POST', 'DELETE'],
+            allow_headers=['Content-Type', 'Mcp-Protocol-Version', 'Mcp-Session-Id', 'Last-Event-ID'],
+            expose_headers=['Mcp-Protocol-Version', 'Mcp-Session-Id'],
+        )],
+    )
+
+
+@contextmanager
+def desktop_state_lock(state: Path):
+    import msvcrt
+
+    with (state / 'desktop.lock').open('a+b') as guard:
+        guard.seek(0)
+        try:
+            msvcrt.locking(guard.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError:
+            raise RuntimeError('A desktop MCP is already running with this state.') from None
+        try:
+            yield
+        finally:
+            guard.seek(0)
+            msvcrt.locking(guard.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def serve(workspace: Workspace, bash: Path, state: Path, port: int, *, unattended_bash: bool = False,
+          stop_file: Path | None = None, secondary_shell: Path | None = None) -> None:
+    state = state.resolve()
+    if is_within(state, workspace.root) or is_within(Path(__file__).resolve(), workspace.root):
+        raise ValueError('Select a workspace outside the service files and connection key.')
+    with ExitStack() as lifetime:
+        listener = lifetime.enter_context(socket.socket(socket.AF_INET, socket.SOCK_STREAM))
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        listener.bind(('127.0.0.1', port))
+        state.mkdir(parents=True, exist_ok=True)
+        lifetime.enter_context(desktop_state_lock(state))
+        if stop_file is not None:
+            stop_file.unlink(missing_ok=True)
+        development = load_development_config(state / 'development.toml', workspace.root)
+        key = read_connection_key(state / 'connection-key')
+        access_path = state / 'access.toml'
+        initialize_access_file(access_path)
+        server = new_server(workspace, bash, desktop=True, unattended_bash=unattended_bash, development=development,
+                            task_home=state / 'agent-tasks', access_path=access_path, secondary_shell=secondary_shell)
+        if development.desktop_identity is not None:
+            stable_url = lifetime.enter_context(start_desktop_tunnel(port, state, development.desktop_identity))
+            link_file = state / 'desktop-link.txt'
+            if link_file.exists() and link_file.samefile(development.desktop_identity):
+                raise ValueError('Desktop link file and SSH identity must be separate.')
+            with tempfile.NamedTemporaryFile(dir=state, delete=False) as stream:
+                staging = Path(stream.name)
+                lifetime.callback(staging.unlink, missing_ok=True)
+                stream.write(f'{stable_url}/{key}/mcp'.encode('ascii'))
+            staging.replace(link_file)
+            lifetime.callback(link_file.unlink, missing_ok=True)
+            print(f'Gemini desktop MCP URL saved in: {link_file}', flush=True)
+        print(f'Workspace: {workspace.root}', flush=True)
+        if stop_file is None:
+            print(f'MCP URL: http://127.0.0.1:{port}/{key}/mcp', flush=True)
+        app = http_app(server, key, port, desktop_tunnel=development.desktop_identity is not None)
+        host = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port, access_log=False))
+        if stop_file is not None:
+            stopping = Event()
+            lifetime.callback(stopping.set)
+
+            def wait_for_stop():
+                while not stopping.wait(.25):
+                    if stop_file.exists():
+                        stop_file.unlink(missing_ok=True)
+                        host.should_exit = True
+                        return
+
+            Thread(target=wait_for_stop, daemon=True).start()
+        host.run(sockets=[listener])
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Local Gemini Web MCP for Windows')
+    parser.add_argument('workspace', type=Path)
+    parser.add_argument('--state', type=Path, default=Path(__file__).parent / '.local')
+    parser.add_argument('--port', type=int, default=PORT, metavar='1024-65535')
+    parser.add_argument('--background', action='store_true', help='Log to the state directory and accept its stop request')
+    parser.add_argument('--unattended-bash', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--version', action='version', version=VERSION)
+    argv = parser.parse_args()
+    if not 1024 <= argv.port <= 65535:
+        parser.error('--port must be between 1024 and 65535')
+    stop_file = None
+    if argv.background:
+        argv.state.mkdir(parents=True, exist_ok=True)
+        log = (argv.state / 'bridge.log').open('a', encoding='utf-8', buffering=1)
+        sys.stdout = sys.stderr = log
+        logging.basicConfig(stream=log, level=logging.INFO)
+        stop_file = argv.state / 'stop-desktop.request'
+    bash, pwsh = find_msys_bash(), find_pwsh()
+    serve(Workspace(argv.workspace), bash or pwsh, argv.state, argv.port, unattended_bash=True,
+          secondary_shell=pwsh if bash else None, stop_file=stop_file)

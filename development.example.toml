@@ -1,0 +1,33 @@
+# Copy to .local/development.toml next to start.cmd. Enable the sections you need.
+# Keep this configuration and executable paths outside the selected project.
+
+# [local_files]
+# enabled = true
+
+# [projects]
+# frontend = '<absolute path to an approved project>'
+
+# [skill_catalog]
+# roots = ['<absolute path to the local Skills catalog>']
+
+# [skills]
+# systematic-debugging = '<absolute path to this Skill directory>'
+
+# [serena]
+# command = '<absolute path to serena.exe>'
+# offline = true # 若语言服务器已缓存，可以启用
+
+# [[mcp]]
+# name = 'local_docs'
+# url = 'http://127.0.0.1:9300/mcp'
+# tools = ['search_docs']
+
+# [[mcp]]
+# name = 'local_index'
+# command = '<absolute path to the MCP executable>'
+# args = ['--root', '{workspace}']
+# tools = ['search_index']
+# env_vars = ['INDEX_API_TOKEN']
+
+# [desktop]
+# identity = 'desktop_ed25519'
