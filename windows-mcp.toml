@@ -1,2 +1,5 @@
 [server]
 transport = "stdio"
+
+[control]
+policy = "relaxed"

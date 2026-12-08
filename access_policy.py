@@ -12,7 +12,7 @@ _READ_TOOLS = frozenset({
     'list_directory', 'read_file', 'project_info', 'read_lines', 'search_code', 'git_diff',
     'list_local_directory', 'read_local_text', 'load_local_attachment', 'inspect_local_media',
     'list_projects', 'get_task', 'resume_task', 'read_skill', 'search_skills', 'list_skills',
-    'task_serena', 'read_job_output', 'review_agent_task',
+    'task_serena', 'read_job_output', 'read_files_batch', 'review_agent_task',
     *(f'serena_{name}' for name in SERENA_TOOLS),
 })
 _WRITE_TOOLS = frozenset({
@@ -21,7 +21,7 @@ _WRITE_TOOLS = frozenset({
 })
 _READ_WRITE_TOOLS = frozenset({'copy_local_file', 'move_local_file', 'start_task', 'prepare_agent_task'})
 _COMMAND_TOOLS = frozenset({'run_bash', 'run_pwsh', 'start_job'})
-_JOB_LIFECYCLE_TOOLS = frozenset({'job_status', 'stop_job'})
+_JOB_LIFECYCLE_TOOLS = frozenset({'list_jobs', 'job_status', 'stop_job'})
 
 
 def initialize_access_file(path: Path) -> None:
@@ -52,8 +52,14 @@ class AccessPolicy(Middleware):
             return {name: settings[name] for name in _PERMISSIONS}
         return dict.fromkeys(_PERMISSIONS, False)
 
-    def required_permissions(self, name: str) -> tuple[str, ...]:
+    def required_permissions(self, name: str, arguments: dict | None = None) -> tuple[str, ...]:
         # Existing jobs must remain observable and stoppable after revocation.
+        if name == 'replace_text_block':
+            if (arguments or {}).get('preview', True) is True:
+                return ('file_read',)
+            return ('file_read', 'file_write')
+        if name == 'job_status' and arguments and (arguments.get('include_output') or arguments.get('cursor') is not None):
+            return ('file_read',)
         if name in _JOB_LIFECYCLE_TOOLS:
             return ()
         if name.startswith(self.provider_prefixes):
@@ -72,7 +78,7 @@ class AccessPolicy(Middleware):
 
     async def on_call_tool(self, context, call_next):
         name = context.message.name
-        required = self.required_permissions(name)
+        required = self.required_permissions(name, context.message.arguments)
         if required:
             access = self.current_access()
             disabled = [permission for permission in required if not access[permission]]

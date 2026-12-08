@@ -325,12 +325,27 @@ class ToolAllowlist(Transform):
         return None
 
 
+def provider_arguments(item: McpSource) -> list[str]:
+    args = list(item.args)
+    if item.name != 'chrome_devtools':
+        return args
+    flags = {arg.split('=', 1)[0].lower() for arg in args if arg.startswith('--')}
+    attached = {'--browserurl', '--wsendpoint', '--autoconnect', '--cdp-endpoint'}
+    configured_display = {'--headless', '--no-headless'}
+    isolated = '--isolated=true' in args or (
+        '--isolated' in args and args[args.index('--isolated') + 1:args.index('--isolated') + 2] != ['false']
+    )
+    if isolated and not flags.intersection(attached | configured_display):
+        args.append('--headless')
+    return args
+
+
 def attach_mcp_providers(server, config: DevelopmentConfig) -> list:
     transports = []
     for item in config.providers:
         transport: StdioTransport | StreamableHttpTransport
         if item.command is not None:
-            transport = StdioTransport(str(item.command), list(item.args), env=item.env, cwd=str(item.command.parent))
+            transport = StdioTransport(str(item.command), provider_arguments(item), env=item.env, cwd=str(item.command.parent))
         elif item.url is not None:
             transport = StreamableHttpTransport(item.url)
         else:

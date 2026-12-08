@@ -1,5 +1,5 @@
 fastmcp==4.1.6
-windows-mcp==0.8.8
+windows-mcp==0.9.1
 pypdf==7.2.0
 winrt-Windows.Globalization==4!10.0.28000.2957
 winrt-Windows.Graphics.Imaging==4!10.0.28000.2957

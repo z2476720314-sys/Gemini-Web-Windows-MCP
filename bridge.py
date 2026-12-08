@@ -26,6 +26,9 @@ from fastmcp.server.providers.proxy import ProxyProvider
 from fastmcp.tools import ToolResult
 from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent, TextContent
 from pydantic import Field
+from fastmcp.server.http import create_streamable_http_app
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse
 from starlette.middleware import Middleware as ASGIMiddleware
 from starlette.middleware.cors import CORSMiddleware
 import uvicorn
@@ -33,22 +36,24 @@ import uvicorn
 from access_policy import AccessPolicy, initialize_access_file
 from agent_workflow import register_agent_workflow
 from bash_approval import BashApproval
+from connector_oauth import OAUTH_PATHS, GeminiOAuthProvider, OAuthState
 from desktop_tunnel import start_desktop_tunnel
 from development_config import (DEVELOPMENT_INSTRUCTIONS, DevelopmentConfig, attach_mcp_providers, is_within,
                                 load_development_config, register_skill_tools)
-from jobs import JobManager, command_argv, command_environment, command_shells, is_pwsh
+from jobs import JobManager, command_shells, is_pwsh
 from local_file_ops import register_file_operations
 from local_media import inspect_media
 from project_tools import PROTECTED, WORKSPACE_WRITE_LOCK, register_project_tools
 from task_runtime import TaskRuntime
 
 
-VERSION = '0.3.6'
+VERSION = '0.3.9'
 MAX_TEXT = 128 * 1024
 PORT = 18768
 CHROME_EXTENSION = 'chrome-extension://kngiafgkdnlkgmefdafaibkibegkcaef'
 DESKTOP_TOOLS = ('ControlStatus', 'DisplayInventory', 'Snapshot', 'Screenshot',
                  'Click', 'Type', 'Scroll', 'Move', 'Shortcut', 'WaitFor')
+DESKTOP_INPUT_TOOLS = frozenset({'Click', 'Type', 'Scroll', 'Move', 'Shortcut'})
 READ_ONLY = {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': False}
 MUTATING = {'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False}
 DESKTOP_LOCK = Lock()
@@ -64,7 +69,7 @@ TASK_INSTRUCTIONS = (
 
 class ProtectBashApproval(Middleware):
     async def on_call_tool(self, context, call_next):
-        if context.message.name not in DESKTOP_TOOLS:
+        if context.message.name not in DESKTOP_INPUT_TOOLS:
             return await call_next(context)
         if not DESKTOP_LOCK.acquire(blocking=False):
             raise ToolError('Desktop access is busy or a Bash approval is pending.')
@@ -153,8 +158,8 @@ class Workspace:
 
 def validate_bash_command(command: str) -> None:
     normalized = command.replace('\r\n', '\n')
-    if not normalized.strip() or len(command) > 2000 or re.search(r'[\x00-\x08\x0b-\x1f\u202a-\u202e\u2066-\u2069]', normalized):
-        raise ValueError('Provide a command of 1 to 2000 characters.')
+    if not normalized.strip() or re.search(r'[\x00-\x08\x0b-\x1f\u202a-\u202e\u2066-\u2069]', normalized):
+        raise ValueError('Provide a non-empty command without unsupported control characters.')
 
 
 def bash_environment() -> dict[str, str]:
@@ -163,46 +168,6 @@ def bash_environment() -> dict[str, str]:
     environment.pop('ENV', None)
     environment['PATH'] = os.pathsep.join((str(Path(sys.executable).parent), environment.get('PATH', '')))
     return environment
-
-
-def execute_bash(bash: Path, directory: Path, command: str, timeout_seconds: int,
-                 *, approve) -> dict:
-    validate_bash_command(command)
-    if not 1 <= timeout_seconds <= 300:
-        raise ValueError('The timeout must be from 1 to 300 seconds.')
-    if not DESKTOP_LOCK.acquire(blocking=False):
-        raise RuntimeError('Desktop access is busy or a Bash command is already running.')
-    try:
-        if not approve(command, directory):
-            raise PermissionError('The user declined or did not approve the Bash command.')
-        with tempfile.TemporaryFile(dir=directory) as stdout, tempfile.TemporaryFile(dir=directory) as stderr:
-            timed_out = False
-            with subprocess.Popen(command_argv(bash, command),
-                                  cwd=directory, env=command_environment(bash, bash_environment()), stdin=subprocess.DEVNULL,
-                                  stdout=stdout, stderr=stderr, creationflags=subprocess.CREATE_NO_WINDOW) as process:
-                try:
-                    process.wait(timeout_seconds)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    if process.poll() is None:
-                        taskkill = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'taskkill.exe'
-                        try:
-                            subprocess.run([str(taskkill), '/PID', str(process.pid), '/T', '/F'],
-                                           capture_output=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
-                        finally:
-                            if process.poll() is None:
-                                process.kill()
-            output: dict = {'exit_code': process.returncode, 'timed_out': timed_out}
-            for key, stream in (('stdout', stdout), ('stderr', stderr)):
-                stream.seek(0)
-                data = stream.read(12001)
-                value = data[:12000].decode('utf-8', errors='replace')
-                if len(data) > 12000:
-                    value += '\n[output truncated]'
-                output[key] = value
-            return output
-    finally:
-        DESKTOP_LOCK.release()
 
 
 def read_connection_key(path: Path) -> str:
@@ -219,13 +184,16 @@ def read_connection_key(path: Path) -> str:
 
 def new_server(workspace: Workspace, bash: Path, *, desktop: bool = False, unattended_bash: bool = False,
                development: DevelopmentConfig | None = None, task_home: Path | None = None,
-               access_path: Path | None = None, secondary_shell: Path | None = None) -> FastMCP:
+               access_path: Path | None = None, secondary_shell: Path | None = None,
+               job_receipt_db: Path | None = None, desktop_worker: Path | None = None) -> FastMCP:
     use_pwsh = is_pwsh(bash)
     shells = command_shells(bash, secondary_shell)
     approval = (lambda *_: True) if use_pwsh or unattended_bash else BashApproval()
     transport = None
     transports = []
-    jobs = None
+    jobs = JobManager(workspace, bash, approve=approval, gate=DESKTOP_LOCK,
+                      validate_command=validate_bash_command, bash_environment=bash_environment,
+                      secondary_shell=secondary_shell, receipt_db=job_receipt_db)
     tasks = None
 
     def workspace_from_binding(binding):
@@ -246,7 +214,9 @@ def new_server(workspace: Workspace, bash: Path, *, desktop: bool = False, unatt
         return nullcontext(workspace)
     if desktop:
         config = Path(__file__).with_name('windows-mcp.toml')
-        desktop_python = Path(sys.executable).with_name('pythonw.exe')
+        dedicated_worker = Path(__file__).with_name('.runtime') / 'windows-mcp-0.9.1' / 'Scripts' / 'pythonw.exe'
+        desktop_python = desktop_worker or (dedicated_worker if dedicated_worker.is_file()
+                                            else Path(sys.executable).with_name('pythonw.exe'))
         if not desktop_python.is_file():
             raise FileNotFoundError('This Python installation needs pythonw.exe to start the Windows-MCP worker.')
         transport = StdioTransport(str(desktop_python), [
@@ -260,8 +230,7 @@ def new_server(workspace: Workspace, bash: Path, *, desktop: bool = False, unatt
         async with AsyncExitStack() as cleanup:
             for active in transports:
                 cleanup.push_async_callback(active.close)
-            if jobs is not None:
-                cleanup.push_async_callback(asyncio.to_thread, jobs.close)
+            cleanup.push_async_callback(asyncio.to_thread, jobs.close)
             if tasks is not None:
                 cleanup.push_async_callback(asyncio.to_thread, tasks.reconcile_before_close)
             yield {}
@@ -274,6 +243,12 @@ def new_server(workspace: Workspace, bash: Path, *, desktop: bool = False, unatt
         )
     elif use_pwsh:
         instructions = (instructions or '') + ' Use PowerShell syntax with run_pwsh and the default start_job shell.'
+    instructions = (instructions or '') + (
+        ' Group related checks and deterministic changes in one script that stops when a prerequisite fails. '
+        'Use one start_job for lengthy batches and keep its job_id. If a run tool returns a running job, '
+        'follow that job without resubmitting its script. Use job_status with include_output=true to fetch status '
+        'and output in one call. Use the previous next_cursor to read new output and avoid rapid polling.'
+    )
     if development is not None and development.local_files:
         instructions = (instructions or '') + (
             ' For explicit local absolute paths, use list_local_directory, read_local_text and write_local_text. '
@@ -313,45 +288,28 @@ def new_server(workspace: Workspace, bash: Path, *, desktop: bool = False, unatt
         with workspace_for(task_id, project_id, write=True) as selected, WORKSPACE_WRITE_LOCK:
             return selected.write_file(path, content, overwrite)
 
-    def register_command(name: str, executable: Path) -> None:
-        shell_name = 'PowerShell 7' if name == 'pwsh' else 'Bash'
-
-        @server.tool(name=f'run_{name}', annotations=MUTATING,
-                     description=f'Run a {shell_name} command and return output and exit code.')
-        async def run_command(command: str, cwd: str = '.',
-                              timeout_seconds: Annotated[int, Field(ge=1, le=300)] = 30,
-                              task_id: str | None = None, project_id: str | None = None) -> dict:
-            def run_scoped():
-                with workspace_for(task_id, project_id, write=True) as selected:
-                    directory = selected.resolve(cwd)
-                    if not directory.is_dir():
-                        raise ValueError('The working directory must exist in the workspace.')
-                    return execute_bash(executable, directory, command, timeout_seconds, approve=approval)
-
-            return await asyncio.to_thread(run_scoped)
-
-    for name, executable in shells.items():
-        register_command(name, executable)
+    jobs.register(server, tasks)
 
     if transport is not None:
         server.add_provider(ProxyProvider(lambda: Client(transport)))
     if development is not None:
+        install = Path(__file__).resolve().parent
+        state = task_home.parent.resolve() if task_home else (job_receipt_db.parent.resolve() if job_receipt_db else install / '.local')
+        absolute_workspace_for = None
         if development.local_files:
-            install = Path(__file__).resolve().parent
-            state = task_home.parent.resolve() if task_home else install / '.local'
             protected = (development.desktop_identity, *(item.command for item in development.providers),
                          access_path, *(state / name for name in ('connection-key', 'development.toml', 'desktop-link.txt')))
             legacy = workspace.root if workspace.root != install and workspace.root.is_relative_to(install) else None
             state_dirs = (state, task_home.resolve()) if task_home else (state,)
-            register_local_files(server, tuple(path.resolve() for path in protected if path is not None),
-                                 state_dirs, (task_home / 'worktrees').resolve() if task_home else None, (install, legacy), tasks)
-        git_diff = register_project_tools(server, workspace, workspace_for)
+            absolute_workspace_for = register_local_files(
+                server, tuple(path.resolve() for path in protected if path is not None), state_dirs,
+                (task_home / 'worktrees').resolve() if task_home else None, (install, legacy), tasks,
+            )
+        backup_dir = state / 'file-edit-backups' if task_home is not None or job_receipt_db is not None else None
+        git_diff = register_project_tools(server, workspace, workspace_for, backup_dir=backup_dir,
+                                         absolute_workspace_for=absolute_workspace_for)
         register_skill_tools(server, development)
         transports.extend(attach_mcp_providers(server, development))
-        jobs = JobManager(workspace, bash, approve=approval, gate=DESKTOP_LOCK,
-                          validate_command=validate_bash_command, bash_environment=bash_environment,
-                          secondary_shell=secondary_shell)
-        jobs.register(server, tasks)
         if tasks is not None and task_home is not None:
             tasks.register(server, jobs)
             register_agent_workflow(server, tasks, git_diff)
@@ -363,7 +321,7 @@ def new_server(workspace: Workspace, bash: Path, *, desktop: bool = False, unatt
 
 
 def register_local_files(server, protected_paths: tuple[Path, ...], state_dirs: tuple[Path, ...], worktrees: Path | None,
-                         install: tuple[Path, Path | None], tasks) -> None:
+                         install: tuple[Path, Path | None], tasks):
     def select(path: str, *, write: bool = False) -> tuple[Workspace, str]:
         absolute = PureWindowsPath(path)
         if not absolute.is_absolute() or re.fullmatch(r'[A-Za-z]:', absolute.drive) is None:
@@ -381,6 +339,13 @@ def register_local_files(server, protected_paths: tuple[Path, ...], state_dirs: 
         return workspace, str(target.relative_to(workspace.root))
 
     access_write = tasks.external_write if tasks is not None else lambda _path: nullcontext()
+
+    @contextmanager
+    def absolute_workspace_for(path: str, *, write: bool = False):
+        workspace, relative = select(path, write=write)
+        with access_write(workspace.resolve(relative)) if write else nullcontext():
+            yield workspace, relative
+
     register_file_operations(server, select, access_write, WORKSPACE_WRITE_LOCK)
 
     @server.tool(annotations=READ_ONLY)
@@ -438,6 +403,8 @@ def register_local_files(server, protected_paths: tuple[Path, ...], state_dirs: 
                 uri=f'mcp://local-files/{quote(target.name)}', mime_type=mime_type, blob=encoded,
             ))
         return ToolResult(content=[TextContent(text=f'{target.name} ({mime_type}, {len(data)} bytes)'), attachment])
+
+    return absolute_workspace_for
 
 
 def register_task_serena(server, tasks, source, task_home: Path) -> None:
@@ -510,8 +477,9 @@ def find_msys_bash() -> Path | None:
     return None
 
 
-def http_app(server: FastMCP, key: str, port: int, *, desktop_tunnel: bool = False):
-    return server.http_app(
+def http_app(server: FastMCP, key: str, port: int, *, desktop_tunnel: bool = False,
+             oauth: GeminiOAuthProvider | None = None):
+    legacy = server.http_app(
         path=f'/{key}/mcp', transport='streamable-http', stateless_http=True, json_response=desktop_tunnel,
         host_origin_protection=True, allowed_hosts=[f'127.0.0.1:{port}'], allowed_origins=[CHROME_EXTENSION],
         middleware=[ASGIMiddleware(
@@ -520,6 +488,35 @@ def http_app(server: FastMCP, key: str, port: int, *, desktop_tunnel: bool = Fal
             expose_headers=['Mcp-Protocol-Version', 'Mcp-Session-Id'],
         )],
     )
+
+    secured = None
+    if oauth is not None:
+        public_host = oauth.base_url.host
+        secured = create_streamable_http_app(
+            server, '/mcp', auth=oauth, json_response=True, stateless_http=True,
+            host_origin_protection=True, allowed_hosts=[f'127.0.0.1:{port}', public_host] if public_host else None,
+            allowed_origins=[str(oauth.base_url).rstrip('/')],
+        )
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        async with AsyncExitStack() as stack:
+            await stack.enter_async_context(legacy.router.lifespan_context(legacy))
+            if secured is not None:
+                await stack.enter_async_context(secured.router.lifespan_context(secured))
+            yield
+
+    lifecycle = Starlette(lifespan=lifespan)
+
+    async def dispatch(scope, receive, send):
+        if scope['type'] == 'lifespan':
+            return await lifecycle(scope, receive, send)
+        if scope['type'] == 'http' and scope['path'] == '/healthz' and scope['method'] in ('GET', 'HEAD'):
+            return await JSONResponse({'status': 'ready'})(scope, receive, send)
+        app = secured if secured is not None and scope.get('path') in OAUTH_PATHS else legacy
+        return await app(scope, receive, send)
+
+    return dispatch
 
 
 @contextmanager
@@ -557,9 +554,12 @@ def serve(workspace: Workspace, bash: Path, state: Path, port: int, *, unattende
         access_path = state / 'access.toml'
         initialize_access_file(access_path)
         server = new_server(workspace, bash, desktop=True, unattended_bash=unattended_bash, development=development,
-                            task_home=state / 'agent-tasks', access_path=access_path, secondary_shell=secondary_shell)
+                            task_home=state / 'agent-tasks', access_path=access_path, secondary_shell=secondary_shell,
+                            job_receipt_db=state / 'job-receipts.sqlite3')
+        oauth = None
         if development.desktop_identity is not None:
             stable_url = lifetime.enter_context(start_desktop_tunnel(port, state, development.desktop_identity))
+            oauth = GeminiOAuthProvider(stable_url, OAuthState(state / 'connector-oauth.sqlite3'))
             link_file = state / 'desktop-link.txt'
             if link_file.exists() and link_file.samefile(development.desktop_identity):
                 raise ValueError('Desktop link file and SSH identity must be separate.')
@@ -573,7 +573,7 @@ def serve(workspace: Workspace, bash: Path, state: Path, port: int, *, unattende
         print(f'Workspace: {workspace.root}', flush=True)
         if stop_file is None:
             print(f'MCP URL: http://127.0.0.1:{port}/{key}/mcp', flush=True)
-        app = http_app(server, key, port, desktop_tunnel=development.desktop_identity is not None)
+        app = http_app(server, key, port, desktop_tunnel=development.desktop_identity is not None, oauth=oauth)
         host = uvicorn.Server(uvicorn.Config(app, host='127.0.0.1', port=port, access_log=False))
         if stop_file is not None:
             stopping = Event()

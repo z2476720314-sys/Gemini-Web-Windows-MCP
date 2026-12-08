@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from bridge import find_msys_bash, find_pwsh
-from jobs import command_argv
+from jobs import command_argv, command_input
 
 
 class PortabilityTests(unittest.TestCase):
@@ -36,8 +36,9 @@ class PortabilityTests(unittest.TestCase):
         self.assertTrue(script.with_name('stop-desktop.cmd').is_file())
 
     def test_powershell_preserves_smart_quotes(self):
-        result = subprocess.run(command_argv(find_pwsh(), 'Write-Output "O’Reilly"'),
-                                capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        with command_input('Write-Output "O’Reilly"') as stdin:
+            result = subprocess.run(command_argv(find_pwsh()), stdin=stdin,
+                                    capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout.decode('utf-8').strip(), 'O’Reilly')
 
