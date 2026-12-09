@@ -3,7 +3,7 @@ import os
 import re
 import shutil
 import tomllib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePath, PureWindowsPath
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
@@ -40,6 +40,7 @@ class McpSource:
     url: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     builtin_serena: bool = False
+    flow_profile: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,46 @@ def _host_path(base: Path, workspace: Path, value: str, description: str) -> Pat
     if is_within(path, workspace):
         raise ValueError(f'{description} must be outside the workspace.')
     return path
+
+
+FLOW_CHROME_MARKER = 'chrome-flow.enabled'
+_CHROME_ATTACH_FLAGS = {'--browserurl', '--browser-url', '-u', '--wsendpoint', '--ws-endpoint', '-w',
+                        '--autoconnect', '--auto-connect', '--cdp-endpoint'}
+_CHROME_PROFILE_FLAGS = {'--userdatadir', '--user-data-dir'}
+_CHROME_DISPLAY_FLAGS = {'--headless', '--no-headless'}
+
+
+def _argument_names(args) -> set[str]:
+    return {arg.partition('=')[0].casefold() for arg in args if arg.startswith('-')}
+
+
+def flow_profile_path(state: Path) -> Path:
+    profile = state.resolve() / 'flow-chrome-profile'
+    if profile.resolve() != profile or (profile.exists() and not profile.is_dir()):
+        raise ValueError('Flow profile must be a regular directory under local MCP state.')
+    return profile
+
+
+def _chrome_launch_overrides(item: McpSource) -> bool:
+    if '--config' in _argument_names(item.args):
+        return True
+    if local := item.env.get('LOCALAPPDATA') or os.environ.get('LOCALAPPDATA'):
+        if (Path(local) / 'Google' / 'cd4a' / 'config.json').is_file():
+            return True
+    options = iter(item.args)
+    for arg in options:
+        name, equal, value = arg.partition('=')
+        if name.casefold() in {'--chromearg', '--chrome-arg'}:
+            inner = value if equal else next(options, '')
+            if inner.strip().casefold().startswith(('--user-data-dir', '--profile-directory')):
+                return True
+    return False
+
+
+def supports_managed_flow_profile(item: McpSource) -> bool:
+    return (item.name == 'chrome_devtools' and item.command is not None
+            and not _argument_names(item.args).intersection(_CHROME_ATTACH_FLAGS | _CHROME_PROFILE_FLAGS)
+            and not _chrome_launch_overrides(item))
 
 
 def load_development_config(path: Path, workspace: Path) -> DevelopmentConfig:
@@ -155,8 +196,11 @@ def load_development_config(path: Path, workspace: Path) -> DevelopmentConfig:
                    for values in (args, env_vars)):
                 raise ValueError(f'MCP provider {name!r} requires string arrays for args and env_vars.')
             environment = {key: os.environ[key] for key in env_vars if key in os.environ}
-            providers.append(McpSource(name, tuple(tools), executable,
-                                       tuple(arg.replace('{workspace}', str(workspace)) for arg in args), env=environment))
+            provider = McpSource(name, tuple(tools), executable,
+                                 tuple(arg.replace('{workspace}', str(workspace)) for arg in args), env=environment)
+            if (base / FLOW_CHROME_MARKER).is_file() and supports_managed_flow_profile(provider):
+                provider = replace(provider, flow_profile=flow_profile_path(base))
+            providers.append(provider)
 
     for item in providers:
         if item.command is not None and not item.command.is_file():
@@ -329,13 +373,25 @@ def provider_arguments(item: McpSource) -> list[str]:
     args = list(item.args)
     if item.name != 'chrome_devtools':
         return args
-    flags = {arg.split('=', 1)[0].lower() for arg in args if arg.startswith('--')}
-    attached = {'--browserurl', '--wsendpoint', '--autoconnect', '--cdp-endpoint'}
-    configured_display = {'--headless', '--no-headless'}
+    if item.flow_profile is not None:
+        saved = []
+        skip_boolean = False
+        for arg in args:
+            if skip_boolean and arg.casefold() in {'true', 'false'}:
+                skip_boolean = False
+                continue
+            name, equal, _ = arg.partition('=')
+            if name.casefold() in _CHROME_DISPLAY_FLAGS | {'--isolated', '--no-isolated'}:
+                skip_boolean = not equal
+            else:
+                skip_boolean = False
+                saved.append(arg)
+        return [*saved, '--headless', f'--userDataDir={item.flow_profile}']
+    flags = _argument_names(args)
     isolated = '--isolated=true' in args or (
         '--isolated' in args and args[args.index('--isolated') + 1:args.index('--isolated') + 2] != ['false']
     )
-    if isolated and not flags.intersection(attached | configured_display):
+    if isolated and not flags.intersection(_CHROME_ATTACH_FLAGS | _CHROME_DISPLAY_FLAGS):
         args.append('--headless')
     return args
 

@@ -47,7 +47,7 @@ from project_tools import PROTECTED, WORKSPACE_WRITE_LOCK, register_project_tool
 from task_runtime import TaskRuntime
 
 
-VERSION = '0.3.9'
+VERSION = '0.3.10'
 MAX_TEXT = 128 * 1024
 PORT = 18768
 CHROME_EXTENSION = 'chrome-extension://kngiafgkdnlkgmefdafaibkibegkcaef'

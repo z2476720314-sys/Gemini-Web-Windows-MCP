@@ -67,3 +67,32 @@ uv --cache-dir .runtime/uv-cache run --no-project --python 3.14 --with-requireme
 ## 桌面与浏览器
 
 Windows 桌面工具由 [CursorTouch Windows-MCP](https://github.com/CursorTouch/Windows-MCP) 提供，可查看当前窗口和截图，也可点击与输入。真实键鼠操作作用于你当前的 Windows 桌面。网页任务可以配置 `chrome_devtools` 的独立会话，默认在后台运行。
+
+
+### 用同一份 Chrome 登录状态运行 Flow
+
+如果已接入 `chrome_devtools`，继续使用现有的 `command`、`args`、`tools` 配置。一台新电脑先安装 Google Chrome 和 Node.js LTS，然后在项目目录安装 [Chrome DevTools MCP](https://github.com/ChromeDevTools/chrome-devtools-mcp)。
+
+```text
+npm --cache .runtime/npm-cache install --prefix .runtime/chrome-tools chrome-devtools-mcp
+```
+
+在 `.local/development.toml` 新增或更新现有 `chrome_devtools` 条目。用真实的本机绝对路径替换下列占位符。
+
+```toml
+[[mcp]]
+name = 'chrome_devtools'
+command = '<node.exe 的绝对路径>'
+args = ['<项目根目录>/.runtime/chrome-tools/node_modules/chrome-devtools-mcp/out/Default/gen/src/bin/chrome-devtools-mcp.js', '--isolated', '--no-usage-statistics']
+tools = ['new_page', 'navigate_page', 'list_pages', 'take_snapshot', 'click', 'fill', 'wait_for', 'close_page']
+```
+
+启动一次 MCP 以创建默认工作区。在项目目录执行以下命令，打开 Flow 的专用登录窗口。若启动时用了自定义工作区，执行时加上 `--workspace` 及同一目录。
+
+```text
+uv --cache-dir .runtime/uv-cache run --no-project --python 3.14 --with-requirements requirements.txt python mcp_control.py flow-login
+```
+
+看到 Flow 项目页后关闭这个专用窗口，再重启 MCP。程序会从同一条 `chrome_devtools` 配置启动无头 Chrome，使用 `.local/flow-chrome-profile` 持久保存登录。原有工具权限照常生效。登录失效时，先停止使用此 Profile 的 MCP，再运行 `flow-login` 重新登录。
+
+如果需要恢复原启动方式，删除本机的 `.local/chrome-flow.enabled` 后重启。Profile 仍保存在原目录。

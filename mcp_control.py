@@ -3,7 +3,10 @@ import argparse
 import asyncio
 import json
 import logging
+import os
+import subprocess
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -12,6 +15,8 @@ import httpx2
 from fastmcp import Client
 
 from connector_oauth import OAuthState
+from development_config import (FLOW_CHROME_MARKER, McpSource, flow_profile_path, load_development_config,
+                                supports_managed_flow_profile)
 
 ROOT = Path(__file__).resolve().parent
 DEFAULT_PORT = 18768
@@ -91,14 +96,108 @@ async def diagnose(state: Path, port: int) -> dict:
     return {'local': local, 'https': https, 'oauth': oauth}
 
 
+def _chrome_option(args, *names):
+    for index, arg in enumerate(args):
+        name, equal, value = arg.partition('=')
+        if name.casefold() in names:
+            return value if equal else args[index + 1] if index + 1 < len(args) else None
+    return None
+
+
+def _find_chrome(provider: McpSource) -> Path:
+    override = _chrome_option(provider.args, '--executablepath', '--executable-path', '-e')
+    if override and provider.command is not None:
+        executable = (provider.command.parent / override).resolve()
+        if executable.is_file() and executable.name.casefold() == 'chrome.exe':
+            return executable
+        raise ValueError('The configured Chrome executable could not be found.')
+    channel = _chrome_option(provider.args, '--channel')
+    if channel and channel.casefold() != 'stable':
+        raise ValueError('Set --executablePath to the matching Chrome executable before opening a non-stable channel.')
+
+    import winreg
+
+    app_paths = r'SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe'
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, app_paths) as item:
+                value, _ = winreg.QueryValueEx(item, '')
+            executable = Path(value)
+            if executable.is_file() and executable.name.casefold() == 'chrome.exe':
+                return executable
+        except OSError:
+            pass
+    for name in ('ProgramFiles', 'ProgramFiles(x86)', 'LOCALAPPDATA'):
+        if base := os.environ.get(name):
+            executable = Path(base) / 'Google' / 'Chrome' / 'Application' / 'chrome.exe'
+            if executable.is_file():
+                return executable
+    raise ValueError('Install Google Chrome or set --executablePath in the provider arguments.')
+
+
+def _profile_is_open(profile: Path) -> bool:
+    import psutil
+
+    for process in psutil.process_iter(['name', 'cmdline']):
+        try:
+            if (process.info.get('name') or '').casefold() != 'chrome.exe':
+                continue
+            current = _chrome_option(process.info.get('cmdline') or [], '--user-data-dir')
+            if current and Path(current).resolve() == profile:
+                return True
+        except (OSError, psutil.AccessDenied, psutil.NoSuchProcess):
+            continue
+    return False
+
+
+def flow_login(state: Path, workspace: Path) -> int:
+    """Open the Flow profile once for user sign-in and opt into future headless starts."""
+    config = load_development_config(state / 'development.toml', workspace)
+    provider = next((item for item in config.providers if item.name == 'chrome_devtools'), None)
+    if provider is None:
+        raise ValueError('Configure the local chrome_devtools provider before Flow sign-in.')
+    if not supports_managed_flow_profile(provider):
+        raise ValueError('Flow sign-in setup needs a local Chrome provider without a browser attachment, profile override or external Chrome DevTools configuration.')
+    profile = flow_profile_path(state)
+    if _profile_is_open(profile):
+        raise ValueError('The Flow Chrome profile is in use. Close its login window or stop its MCP first.')
+    executable = _find_chrome(provider)
+    profile.mkdir(exist_ok=True)
+    command = [str(executable), f'--user-data-dir={profile}', '--new-window', 'https://flow.google.com/']
+    if proxy := _chrome_option(provider.args, '--proxyserver', '--proxy-server'):
+        command.insert(-1, f'--proxy-server={proxy}')
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 8
+        while not _profile_is_open(profile):
+            if time.monotonic() >= deadline or process.poll() not in (None, 0):
+                raise ValueError('Chrome did not open the Flow profile. The prior MCP configuration is still active.')
+            time.sleep(0.15)
+        (state / FLOW_CHROME_MARKER).touch()
+    except (OSError, ValueError):
+        if process.poll() is None:
+            process.terminate()
+        raise
+    print('Sign in to Flow. Close its Chrome window, then start or restart the MCP.')
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description='Inspect or pair the local Gemini MCP connector.')
-    parser.add_argument('action', choices=('doctor', 'pair', 'revoke'))
+    parser.add_argument('action', choices=('doctor', 'pair', 'revoke', 'flow-login'))
     parser.add_argument('--state', type=Path, default=ROOT / '.local')
     parser.add_argument('--port', type=int, default=DEFAULT_PORT)
+    parser.add_argument('--workspace', type=Path, default=ROOT / 'workspace')
     args = parser.parse_args()
     state = args.state.resolve()
     logging.disable(logging.CRITICAL)
+    if args.action == 'flow-login':
+        try:
+            return flow_login(state, args.workspace.resolve())
+        except (OSError, ValueError) as error:
+            print(str(error))
+            return 1
     if not (state / 'connection-key').is_file():
         print('MCP has not created local state. Start the installed service first.')
         return 1
