@@ -96,3 +96,13 @@ uv --cache-dir .runtime/uv-cache run --no-project --python 3.14 --with-requireme
 看到 Flow 项目页后关闭这个专用窗口，再重启 MCP。程序会从同一条 `chrome_devtools` 配置启动无头 Chrome，使用 `.local/flow-chrome-profile` 持久保存登录。原有工具权限照常生效。登录失效时，先停止使用此 Profile 的 MCP，再运行 `flow-login` 重新登录。
 
 如果需要恢复原启动方式，删除本机的 `.local/chrome-flow.enabled` 后重启。Profile 仍保存在原目录。
+
+### 在 Gemini 中用 Flow 生图
+
+启用专用 Chrome Profile 后，在 Gemini 对话中用 @ 选择这个关联应用。Flow 工具通过本机回环访问已登录的无头 Chrome，依赖由 requirements.txt 安装的 Playwright。首次登录后无需再打开 Chrome 窗口。
+
+- `flow_generate` 在独立 Flow 项目中生成 1–4 张图片。可以指定模型、画幅、参考图、输出目录和费用上限。可用的模型和画幅以 Flow 页面为准。
+- `flow_agent_images` 一次提交 2–4 个独立场景，使用 Flow Agent 的默认图像设置。结果包含场景编号、媒体 ID 和文件名，并保存一个原图 ZIP。
+- `flow_wait` 用原作业 ID 继续查询。`flow_retry_download` 补下已生成的原图或 ZIP。生成工具需要请求 ID，重试同一请求时使用同一个 ID，避免重复生成。
+
+默认保存到工作区的 flow-output。示例「用 Flow Agent 分别生成一张雨后的老街和一张清晨的河岸，打包保存到工作区。」

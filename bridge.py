@@ -1,6 +1,7 @@
 import argparse
 import asyncio
 import base64
+import importlib.util
 import json
 import logging
 import mimetypes
@@ -47,7 +48,7 @@ from project_tools import PROTECTED, WORKSPACE_WRITE_LOCK, register_project_tool
 from task_runtime import TaskRuntime
 
 
-VERSION = '0.3.10'
+VERSION = '0.3.12'
 MAX_TEXT = 128 * 1024
 PORT = 18768
 CHROME_EXTENSION = 'chrome-extension://kngiafgkdnlkgmefdafaibkibegkcaef'
@@ -195,6 +196,8 @@ def new_server(workspace: Workspace, bash: Path, *, desktop: bool = False, unatt
                       validate_command=validate_bash_command, bash_environment=bash_environment,
                       secondary_shell=secondary_shell, receipt_db=job_receipt_db)
     tasks = None
+    flow_queue = None
+    access = None
 
     def workspace_from_binding(binding):
         root = Path(binding['path'])
@@ -231,6 +234,8 @@ def new_server(workspace: Workspace, bash: Path, *, desktop: bool = False, unatt
             for active in transports:
                 cleanup.push_async_callback(active.close)
             cleanup.push_async_callback(asyncio.to_thread, jobs.close)
+            if flow_queue is not None:
+                cleanup.push_async_callback(flow_queue.close)
             if tasks is not None:
                 cleanup.push_async_callback(asyncio.to_thread, tasks.reconcile_before_close)
             yield {}
@@ -309,7 +314,30 @@ def new_server(workspace: Workspace, bash: Path, *, desktop: bool = False, unatt
         git_diff = register_project_tools(server, workspace, workspace_for, backup_dir=backup_dir,
                                          absolute_workspace_for=absolute_workspace_for)
         register_skill_tools(server, development)
-        transports.extend(attach_mcp_providers(server, development))
+        flow_profile = next((item.flow_profile for item in development.providers
+                             if item.name == 'chrome_devtools' and item.flow_profile is not None
+                             and 'list_pages' in item.tools
+                             and not any('remote-debugging' in arg.casefold() for arg in item.args)), None)
+        flow_profile = flow_profile if access is not None else None
+        if flow_profile is not None:
+            from flow_integration import enable_flow_dependencies
+
+            enable_flow_dependencies()
+            if importlib.util.find_spec('playwright') is None:
+                logging.getLogger(__name__).warning('Flow image tools unavailable: install the Playwright requirement.')
+                flow_profile = None
+        transports.extend(attach_mcp_providers(server, development, flow_profile=flow_profile))
+        if flow_profile is not None:
+            from flow_integration import FlowChrome, FlowPaths, GuardedFlowBrowser, register_flow_tools
+            from flow_queue import FlowQueue
+
+            from flow_browser import FlowBrowser
+
+            paths = FlowPaths(workspace, workspace_for, absolute_workspace_for, access)
+            chrome = FlowChrome(server, flow_profile)
+            browser = GuardedFlowBrowser(FlowBrowser(chrome.connect), paths, state)
+            flow_queue = FlowQueue(state / 'flow-image-jobs.sqlite3', browser)
+            register_flow_tools(server, flow_queue, paths)
         if tasks is not None and task_home is not None:
             tasks.register(server, jobs)
             register_agent_workflow(server, tasks, git_diff)

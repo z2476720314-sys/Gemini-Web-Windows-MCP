@@ -369,7 +369,7 @@ class ToolAllowlist(Transform):
         return None
 
 
-def provider_arguments(item: McpSource) -> list[str]:
+def provider_arguments(item: McpSource, *, flow_debug: bool = False) -> list[str]:
     args = list(item.args)
     if item.name != 'chrome_devtools':
         return args
@@ -386,7 +386,10 @@ def provider_arguments(item: McpSource) -> list[str]:
             else:
                 skip_boolean = False
                 saved.append(arg)
-        return [*saved, '--headless', f'--userDataDir={item.flow_profile}']
+        args = [*saved, '--headless', f'--userDataDir={item.flow_profile}']
+        if flow_debug:
+            args.extend(('--chromeArg=--remote-debugging-port=0', '--chromeArg=--remote-debugging-address=127.0.0.1'))
+        return args
     flags = _argument_names(args)
     isolated = '--isolated=true' in args or (
         '--isolated' in args and args[args.index('--isolated') + 1:args.index('--isolated') + 2] != ['false']
@@ -396,12 +399,13 @@ def provider_arguments(item: McpSource) -> list[str]:
     return args
 
 
-def attach_mcp_providers(server, config: DevelopmentConfig) -> list:
+def attach_mcp_providers(server, config: DevelopmentConfig, *, flow_profile: Path | None = None) -> list:
     transports = []
     for item in config.providers:
         transport: StdioTransport | StreamableHttpTransport
         if item.command is not None:
-            transport = StdioTransport(str(item.command), provider_arguments(item), env=item.env, cwd=str(item.command.parent))
+            args = provider_arguments(item, flow_debug=flow_profile is not None and item.flow_profile == flow_profile)
+            transport = StdioTransport(str(item.command), args, env=item.env, cwd=str(item.command.parent))
         elif item.url is not None:
             transport = StreamableHttpTransport(item.url)
         else:

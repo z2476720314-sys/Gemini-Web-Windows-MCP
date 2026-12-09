@@ -58,6 +58,10 @@ class AccessPolicy(Middleware):
             if (arguments or {}).get('preview', True) is True:
                 return ('file_read',)
             return ('file_read', 'file_write')
+        if name in ('flow_generate', 'flow_agent_images', 'flow_retry_download'):
+            return _PERMISSIONS
+        if name == 'flow_wait':
+            return ('file_read',)
         if name == 'job_status' and arguments and (arguments.get('include_output') or arguments.get('cursor') is not None):
             return ('file_read',)
         if name in _JOB_LIFECYCLE_TOOLS:
