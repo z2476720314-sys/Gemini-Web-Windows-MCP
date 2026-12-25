@@ -424,7 +424,7 @@ def _launch_job(bash: Path, command: str, cwd: Path, environment: dict, *,
 
 class JobManager:
     def __init__(self, workspace, bash: Path, *, approve, gate, validate_command, bash_environment,
-                 secondary_shell: Path | None = None, receipt_db: Path | None = None):
+                 secondary_shell: Path | None = None, receipt_db: Path | None = None, snapshots=None):
         self.workspace = workspace
         self.bash = bash
         self.shells = command_shells(bash, secondary_shell)
@@ -432,6 +432,7 @@ class JobManager:
         self.gate = gate
         self.validate_command = validate_command
         self.bash_environment = bash_environment
+        self.snapshots = snapshots
         self._lock = Lock()
         self._jobs: dict[str, _Job] = {}
         self._closed = False
@@ -625,6 +626,9 @@ class JobManager:
                 job_id = uuid4().hex
                 self.receipts.reserve(job_id, request_id, fingerprint, task_id, project_id,
                                       'pwsh' if is_pwsh(executable) else 'bash')
+                snapshot_scope = None
+                if self.snapshots is not None:
+                    snapshot_scope = self.snapshots.record_workspace(workspace.root, 'command: ' + command[:80])
                 try:
                     job = _launch_job(executable, command, directory, command_environment(executable, self.bash_environment()),
                                       separate_output=timeout_seconds is not None, cancelled=cancelled, job_id=job_id,

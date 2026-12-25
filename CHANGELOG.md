@@ -1,5 +1,12 @@
 # 更新记录
 
+## 0.3.19 · 2026-12-25
+
+- **外发密钥屏蔽：** 新增 `secret_redaction.py` 中间件，工具结果中的常见密钥（OpenAI/Anthropic/Google/GitHub/AWS/Slack、JWT、Bearer/Basic 认证头、`password=` 等赋值、PEM 私钥块）在发送给模型前统一替换为 `[REDACTED:<类型>]`；`read_file` 等文本工具和结构化结果同样生效。
+- **快照撤销 / undo：** 新增 `snapshot_store.py` 与 `list_changes`、`undo_last_change` 工具。文件编辑、应用补丁、删除、移动、重命名、Git 还原在改动前保存有界快照（单次最多 4000 文件 / 64 MiB），后台命令执行前记录工作区快照，存放在系统临时目录 `%TEMP%/gemini-web-mcp-snapshots`；一次撤销可恢复被改文件并删除新建文件。快照自动清理：保留最新 5 个范围、24 小时过期、总量 256 MiB 上限，超出时删除最旧范围，启动时清除崩溃遗留的孤立目录。
+- **功能精简：** 移除本机 Skill 发现与路由（`skill_router.py`、`SKILL-ROUTING.md`、`CODE-REVIEW.md` 及 `list_skills` 等工具）、Serena 集成（`[serena]` 配置、`task_serena` 会话池）、Google Flow 生图（`flow_*.py`）、Windows MCP 桌面工具（`windows-mcp.toml`、`[surface]`），并从 `requirements.txt` 移除 `windows-mcp` 与 `playwright` 依赖；`[[mcp]]` 白名单方式的自定义 MCP 保留。
+- **权限与版本：** `access_policy.py` 同步移除上述工具分类并加入 `list_changes`、`undo_last_change`；版本升至 `0.3.19`。
+
 ## 0.3.18 · 2026-12-25
 
 - **桌面端入口已切换为 Tailscale Funnel：** 本机默认固定 HTTPS 地址改为 `https://<本机名>.<tailnet>.ts.net/<连接密钥>/mcp`，不再依赖 tunnl.gg SSH 隧道；`tunnl.gg` 保留为可选提供方。Funnel 配置由自动启动的 Tailscale Windows 服务持久保存，不需要保持 Tailscale 托盘或窗口打开。

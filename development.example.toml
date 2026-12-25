@@ -7,16 +7,6 @@
 # [projects]
 # frontend = '<absolute path to an approved project>'
 
-# [skill_catalog]
-# roots = ['<absolute path to the local Skills catalog>']
-
-# [skills]
-# systematic-debugging = '<absolute path to this Skill directory>'
-
-# [serena]
-# command = '<absolute path to serena.exe>'
-# offline = true # 若语言服务器已缓存，可以启用
-
 # [[mcp]]
 # name = 'local_docs'
 # url = 'http://127.0.0.1:9300/mcp'
@@ -34,7 +24,3 @@
 # identity = 'desktop_ed25519'
 # provider = 'tailscale'  # Tailscale Funnel; requires Tailscale signed in and Funnel enabled
 
-# [surface]
-# desktop_rpa = true    # 纯编程场景可设为 false，隐藏 10 个桌面 RPA 工具
-# direct_serena = false # 设为 false 仅保留统一 task_serena，避免与顶层 serena_* 重复
-# flow_images = true    # 纯编程场景可设为 false，隐藏 Flow 生图工具

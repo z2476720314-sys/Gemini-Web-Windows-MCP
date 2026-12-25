@@ -667,7 +667,9 @@ def _parse_git_blame_porcelain(raw: bytes) -> list[dict]:
 
 
 def register_project_tools(server, workspace, workspace_for=None, *, backup_dir: Path | None = None,
-                           absolute_workspace_for=None):
+                           absolute_workspace_for=None, snapshots=None):
+    def track(label, *paths, root=None):
+        return snapshots.track(label, paths, root=root) if snapshots is not None else nullcontext()
     def select_workspace(task_id, project_id, *, write=False):
         if workspace_for is not None:
             return workspace_for(task_id, project_id, write=write)
@@ -922,10 +924,12 @@ def register_project_tools(server, workspace, workspace_for=None, *, backup_dir:
         """Apply a unified text patch using a/ and b/ paths. Supports additions, edits, deletions, and renames."""
         with select_workspace(task_id, project_id, write=True) as selected, WORKSPACE_WRITE_LOCK:
             data, paths = _clean_patch(selected, patch)
-            code, _, error = _run([_git_executable(), 'apply', '--whitespace=nowarn', '-p1', '-'],
-                                  selected.root, data=data, env=_git_environment(outside_repo=True))
-            if code:
-                raise ValueError(error.decode('utf-8', errors='replace').strip() or 'Git rejected the patch.')
+            targets = [selected.root.joinpath(*PureWindowsPath(name).parts) for name in paths]
+            with track('apply_patch', *targets, root=selected.root):
+                code, _, error = _run([_git_executable(), 'apply', '--whitespace=nowarn', '-p1', '-'],
+                                      selected.root, data=data, env=_git_environment(outside_repo=True))
+                if code:
+                    raise ValueError(error.decode('utf-8', errors='replace').strip() or 'Git rejected the patch.')
         return {'paths': paths}
 
     @server.tool(annotations=MUTATING)
@@ -953,7 +957,8 @@ def register_project_tools(server, workspace, workspace_for=None, *, backup_dir:
                 return {**result, 'status': 'preview'}
             if before == after:
                 return {**result, 'status': 'unchanged'}
-            backup_id = _commit_text_edit(selected, selected_path, target, original, before, after, backup_dir)
+            with track('replace_text_block', target, root=selected.root):
+                backup_id = _commit_text_edit(selected, selected_path, target, original, before, after, backup_dir)
             return {**result, 'status': 'applied', 'backup_id': backup_id}
 
     @server.tool(annotations=MUTATING)
@@ -982,7 +987,8 @@ def register_project_tools(server, workspace, workspace_for=None, *, backup_dir:
                 return {**result, 'status': 'preview'}
             if before == after:
                 return {**result, 'status': 'unchanged'}
-            backup_id = _commit_text_edit(selected, selected_path, target, original, before, after, backup_dir)
+            with track('replace_text_blocks', target, root=selected.root):
+                backup_id = _commit_text_edit(selected, selected_path, target, original, before, after, backup_dir)
             return {**result, 'status': 'applied', 'backup_id': backup_id}
 
     @server.tool(annotations=MUTATING)
@@ -1076,13 +1082,15 @@ def register_project_tools(server, workspace, workspace_for=None, *, backup_dir:
             if (destination.parts == source.parts and requested_dst.name != source.name
                     and requested_dst.name.casefold() == source.name.casefold()):
                 renamed = source.with_name(requested_dst.name)
-                os.rename(source, renamed)
+                with track('move_workspace_file', source, renamed, root=selected.root):
+                    os.rename(source, renamed)
                 renamed_rel = renamed.relative_to(selected.root).as_posix()
                 return {'status': 'renamed', 'source_path': src_name, 'destination_path': renamed_rel}
             with suppress(FileNotFoundError):
                 destination.lstat()
                 raise FileExistsError('The destination already exists.')
-            reason = _move_file(source, destination, original)
+            with track('move_workspace_file', source, destination, root=selected.root):
+                reason = _move_file(source, destination, original)
             result = {'status': 'moved', 'source_path': src_name, 'destination_path': dst_name}
             if reason is not None:
                 result.update(status='copied_source_retained', reason=reason)
@@ -1096,7 +1104,8 @@ def register_project_tools(server, workspace, workspace_for=None, *, backup_dir:
             if name == '.' or selected.root.joinpath(*PureWindowsPath(path).parts) != target:
                 raise ValueError('Workspace file deletion requires a regular path without links.')
             original = _single_link_file(target)
-            backup_id = _delete_file(target, original, backup_dir=backup_dir, workspace=selected)
+            with track('delete_workspace_file', target, root=selected.root):
+                backup_id = _delete_file(target, original, backup_dir=backup_dir, workspace=selected)
             result = {'status': 'deleted', 'path': name}
             if backup_id is not None:
                 result['backup_id'] = backup_id
@@ -1234,11 +1243,12 @@ def register_project_tools(server, workspace, workspace_for=None, *, backup_dir:
             if staged:
                 checkout_cmd.append('HEAD')
             checkout_cmd.extend(('--', spec))
-            code, _, error = _run(checkout_cmd, selected.root, env=environment)
-            if code:
-                if backup_path is not None:
-                    shutil.rmtree(backup_path, ignore_errors=True)
-                raise ValueError(error.decode('utf-8', errors='replace').strip() or 'Git could not revert the file.')
+            with track('git_revert_file', target, root=selected.root):
+                code, _, error = _run(checkout_cmd, selected.root, env=environment)
+                if code:
+                    if backup_path is not None:
+                        shutil.rmtree(backup_path, ignore_errors=True)
+                    raise ValueError(error.decode('utf-8', errors='replace').strip() or 'Git could not revert the file.')
 
             if backup_path is not None and target.is_file():
                 meta_file = backup_path / 'meta.json'

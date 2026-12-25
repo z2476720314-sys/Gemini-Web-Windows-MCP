@@ -9,6 +9,7 @@ import shutil
 import stat
 import tempfile
 from contextlib import nullcontext, suppress
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -110,8 +111,11 @@ def _delete_file(target: Path, original: os.stat_result, backup_dir: Path | None
 
 
 def register_file_operations(server, select, external_write, write_lock,
-                             *, backup_dir: Path | None = None) -> None:
+                             *, backup_dir: Path | None = None, snapshots=None) -> None:
     """Register binary file operations with the bridge's local file and task write policies."""
+
+    def track(label, *paths):
+        return snapshots.track(label, paths) if snapshots is not None else nullcontext()
 
     def resolve(path: str, *, write: bool) -> Path:
         if ntpath.basename(path) in ('', '.', '..'):
@@ -132,19 +136,22 @@ def register_file_operations(server, select, external_write, write_lock,
             if (status == 'renamed' and destination.parts == source.parts and requested_destination.name != source.name
                     and requested_destination.name.casefold() == source.name.casefold()):
                 renamed = source.with_name(requested_destination.name)
-                os.rename(source, renamed)
+                with track('local_rename', source, renamed):
+                    os.rename(source, renamed)
                 return {'status': status, 'source_path': str(source), 'destination_path': str(renamed)}
             with suppress(FileNotFoundError):
                 requested_destination.lstat()
                 raise FileExistsError('The destination already exists.')
 
             result = {'status': status, 'source_path': str(source), 'destination_path': str(destination)}
-            if moving:
-                reason = _move_file(source, destination, original)
-                if reason is not None:
-                    result.update(status='copied_source_retained', reason=reason)
-            else:
-                _copy_file(source, destination, original)
+            tracked = (source, destination) if moving else (destination,)
+            with track(f'local_{status}', *tracked):
+                if moving:
+                    reason = _move_file(source, destination, original)
+                    if reason is not None:
+                        result.update(status='copied_source_retained', reason=reason)
+                else:
+                    _copy_file(source, destination, original)
             return result
 
     def remove(path: str) -> dict[str, str]:
@@ -156,7 +163,8 @@ def register_file_operations(server, select, external_write, write_lock,
             original = _regular_file(requested)
             if original.st_nlink != 1:
                 raise ValueError('Select a regular file without hard links.')
-            backup_id = _delete_file(target, original, backup_dir=backup_dir)
+            with track('local_delete', target):
+                backup_id = _delete_file(target, original, backup_dir=backup_dir)
             result = {'status': 'deleted', 'path': str(target)}
             if backup_id is not None:
                 result['backup_id'] = backup_id

@@ -1,8 +1,6 @@
 import argparse
 import asyncio
 import base64
-import importlib.util
-import json
 import logging
 import mimetypes
 import os
@@ -13,18 +11,14 @@ import socket
 import subprocess
 import sys
 import tempfile
-from collections import OrderedDict
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager, nullcontext
 from pathlib import Path, PureWindowsPath
 from threading import Event, Lock, Thread
 from typing import Annotated, Literal
 from urllib.parse import quote, urlsplit
 
-from fastmcp import Client, FastMCP
-from fastmcp.client.transports import StdioTransport
+from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
-from fastmcp.server.middleware import Middleware
-from fastmcp.server.providers.proxy import ProxyProvider
 from fastmcp.tools import ToolResult
 from mcp.types import BlobResourceContents, EmbeddedResource, ImageContent, TextContent
 from pydantic import Field
@@ -41,33 +35,30 @@ from bash_approval import BashApproval
 from connector_oauth import OAUTH_PATHS, GeminiOAuthProvider, OAuthState
 from desktop_tunnel import TunnelStatus, start_desktop_tunnel
 from tailscale_tunnel import start_tailscale_funnel
-from development_config import (DEVELOPMENT_INSTRUCTIONS, SERENA_READ_TOOLS, SERENA_WRITE_TOOLS,
-                                DevelopmentConfig, attach_mcp_providers, is_within,
-                                load_development_config, register_skill_tools)
+from development_config import (DEVELOPMENT_INSTRUCTIONS, DevelopmentConfig, attach_mcp_providers, is_within,
+                                load_development_config)
 from jobs import JobManager, command_shells, is_pwsh
 from local_file_ops import register_file_operations
 from local_media import inspect_media
 from project_tools import (PROTECTED, WORKSPACE_WRITE_LOCK, _git_repo_context, _parse_porcelain_v2,
                            _project_path, _run, register_project_tools)
+from secret_redaction import SecretRedactionMiddleware
+from snapshot_store import SnapshotStore, default_snapshot_directory, register_snapshot_tools
 from task_runtime import TaskRuntime
 
 
-VERSION = '0.3.18'
+VERSION = '0.3.19'
 MAX_TEXT = 128 * 1024
 PORT = 18768
 CHROME_EXTENSION = 'chrome-extension://kngiafgkdnlkgmefdafaibkibegkcaef'
-DESKTOP_TOOLS = ('ControlStatus', 'DisplayInventory', 'Snapshot', 'Screenshot',
-                 'Click', 'Type', 'Scroll', 'Move', 'Shortcut', 'WaitFor')
-DESKTOP_INPUT_TOOLS = frozenset({'Click', 'Type', 'Scroll', 'Move', 'Shortcut'})
 READ_ONLY = {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': False}
 MUTATING = {'readOnlyHint': False, 'destructiveHint': True, 'idempotentHint': False}
-DESKTOP_LOCK = Lock()
+COMMAND_LOCK = Lock()
 TASK_INSTRUCTIONS = (
     ' For managed coding work, use prepare_agent_task for task worktrees and Git state. '
     ' Select registered projects when prompted. Pass task_id to file, '
-    'project and command tools and select project_id for any secondary project. Use task_serena for symbols in a task '
-    'worktree, rather than the default-workspace Serena tools. In a new chat, resume_task reconciles Git and known '
-    'jobs before work continues. Use review_agent_task with actual test job IDs to collect the result and Git diff. '
+    'project and command tools and select project_id for any secondary project. '
+    'In a new chat, resume_task reconciles Git and known jobs before work continues. Use review_agent_task with actual test job IDs to collect the result and Git diff. '
     'Record actual checks and leave merge or publication to the user. '
     'To continue after a tool-call limit or when the user says continue (继续), first call resume_task and follow '
     'the latest checkpoint next_step without repeating completed work. Call checkpoint_task after each verified '
@@ -75,18 +66,6 @@ TASK_INSTRUCTIONS = (
     'next_step. Prefer read_files_batch, replace_text_blocks and one run_bash script per related step, and use '
     'job_status wait_seconds for long jobs to reduce tool calls.'
 )
-
-
-class ProtectBashApproval(Middleware):
-    async def on_call_tool(self, context, call_next):
-        if context.message.name not in DESKTOP_INPUT_TOOLS:
-            return await call_next(context)
-        if not DESKTOP_LOCK.acquire(blocking=False):
-            raise ToolError('Desktop access is busy or a Bash approval is pending.')
-        try:
-            return await call_next(context)
-        finally:
-            DESKTOP_LOCK.release()
 
 
 class Workspace:
@@ -192,21 +171,19 @@ def read_connection_key(path: Path) -> str:
     return key
 
 
-def new_server(workspace: Workspace, bash: Path, *, desktop: bool = False, unattended_bash: bool = False,
+def new_server(workspace: Workspace, bash: Path, *, unattended_bash: bool = False,
                development: DevelopmentConfig | None = None, task_home: Path | None = None,
                access_path: Path | None = None, secondary_shell: Path | None = None,
-               job_receipt_db: Path | None = None, desktop_worker: Path | None = None) -> FastMCP:
+               job_receipt_db: Path | None = None, snapshot_store: SnapshotStore | None = None) -> FastMCP:
     use_pwsh = is_pwsh(bash)
     shells = command_shells(bash, secondary_shell)
     approval = (lambda *_: True) if use_pwsh or unattended_bash else BashApproval()
-    transport = None
     transports = []
-    jobs = JobManager(workspace, bash, approve=approval, gate=DESKTOP_LOCK,
+    snapshots = snapshot_store
+    jobs = JobManager(workspace, bash, approve=approval, gate=COMMAND_LOCK,
                       validate_command=validate_bash_command, bash_environment=bash_environment,
-                      secondary_shell=secondary_shell, receipt_db=job_receipt_db)
+                      secondary_shell=secondary_shell, receipt_db=job_receipt_db, snapshots=snapshots)
     tasks = None
-    flow_queue = None
-    serena_pool = None
     access = None
 
     def workspace_from_binding(binding):
@@ -225,30 +202,12 @@ def new_server(workspace: Workspace, bash: Path, *, desktop: bool = False, unatt
         if task_id is not None or project_id is not None:
             raise ValueError('Task workspaces are not enabled.')
         return nullcontext(workspace)
-    enable_desktop = desktop and (development is None or development.surface.desktop_rpa)
-    if enable_desktop:
-        config = Path(__file__).with_name('windows-mcp.toml')
-        dedicated_worker = Path(__file__).with_name('.runtime') / 'windows-mcp-0.9.1' / 'Scripts' / 'pythonw.exe'
-        desktop_python = desktop_worker or (dedicated_worker if dedicated_worker.is_file()
-                                            else Path(sys.executable).with_name('pythonw.exe'))
-        if not desktop_python.is_file():
-            raise FileNotFoundError('This Python installation needs pythonw.exe to start the Windows-MCP worker.')
-        transport = StdioTransport(str(desktop_python), [
-            '-I', '-B', '-m', 'windows_mcp', 'serve', '--config', str(config),
-            '--transport', 'stdio', '--tools', ','.join(DESKTOP_TOOLS),
-        ], env={'ANONYMIZED_TELEMETRY': 'false', 'POSTHOG_API_KEY': ''}, cwd=str(workspace.root))
-        transports.append(transport)
-
     @asynccontextmanager
     async def lifespan(_server):
         async with AsyncExitStack() as cleanup:
             for active in transports:
                 cleanup.push_async_callback(active.close)
             cleanup.push_async_callback(asyncio.to_thread, jobs.close)
-            if serena_pool is not None:
-                cleanup.push_async_callback(serena_pool.close_all)
-            if flow_queue is not None:
-                cleanup.push_async_callback(flow_queue.close)
             if tasks is not None:
                 cleanup.push_async_callback(asyncio.to_thread, tasks.reconcile_before_close)
             yield {}
@@ -276,9 +235,9 @@ def new_server(workspace: Workspace, bash: Path, *, desktop: bool = False, unatt
         )
     server = FastMCP('Gemini Web Windows MCP', version=VERSION, strict_input_validation=True, lifespan=lifespan,
                      instructions=instructions)
-    server.add_middleware(ProtectBashApproval())
+    server.add_middleware(SecretRedactionMiddleware())
     if access_path is not None:
-        providers = tuple(item.name for item in development.providers if not item.builtin_serena) if development else ()
+        providers = tuple(item.name for item in development.providers) if development else ()
         access = AccessPolicy(access_path, providers)
         server.add_middleware(access)
 
@@ -308,12 +267,15 @@ def new_server(workspace: Workspace, bash: Path, *, desktop: bool = False, unatt
 
     jobs.register(server, tasks)
 
-    if transport is not None:
-        server.add_provider(ProxyProvider(lambda: Client(transport)))
     if development is not None:
         install = Path(__file__).resolve().parent
         state = task_home.parent.resolve() if task_home else (job_receipt_db.parent.resolve() if job_receipt_db else install / '.local')
         backup_dir = state / 'file-edit-backups' if task_home is not None or job_receipt_db is not None else None
+        if snapshots is None and (task_home is not None or job_receipt_db is not None):
+            snapshots = SnapshotStore(default_snapshot_directory())
+            jobs.snapshots = snapshots
+        if snapshots is not None:
+            register_snapshot_tools(server, snapshots)
         absolute_workspace_for = None
         if development.local_files:
             protected = (development.desktop_identity, *(item.command for item in development.providers),
@@ -323,47 +285,19 @@ def new_server(workspace: Workspace, bash: Path, *, desktop: bool = False, unatt
             absolute_workspace_for = register_local_files(
                 server, tuple(path.resolve() for path in protected if path is not None), state_dirs,
                 (task_home / 'worktrees').resolve() if task_home else None, (install, legacy), tasks,
-                backup_dir=backup_dir,
+                backup_dir=backup_dir, snapshots=snapshots,
             )
         git_diff = register_project_tools(server, workspace, workspace_for, backup_dir=backup_dir,
-                                         absolute_workspace_for=absolute_workspace_for)
-        register_skill_tools(server, development)
-        flow_profile = next((item.flow_profile for item in development.providers
-                             if item.name == 'chrome_devtools' and item.flow_profile is not None
-                             and 'list_pages' in item.tools
-                             and not any('remote-debugging' in arg.casefold() for arg in item.args)), None)
-        flow_profile = flow_profile if (access is not None and development.surface.flow_images) else None
-        if flow_profile is not None:
-            from flow_integration import enable_flow_dependencies
-
-            enable_flow_dependencies()
-            if importlib.util.find_spec('playwright') is None:
-                logging.getLogger(__name__).warning('Flow image tools unavailable: install the Playwright requirement.')
-                flow_profile = None
-        transports.extend(attach_mcp_providers(server, development, flow_profile=flow_profile))
-        if flow_profile is not None:
-            from flow_integration import FlowChrome, FlowPaths, GuardedFlowBrowser, register_flow_tools
-            from flow_queue import FlowQueue
-
-            from flow_browser import FlowBrowser
-
-            paths = FlowPaths(workspace, workspace_for, absolute_workspace_for, access)
-            chrome = FlowChrome(server, flow_profile)
-            browser = GuardedFlowBrowser(FlowBrowser(chrome.connect), paths, state)
-            flow_queue = FlowQueue(state / 'flow-image-jobs.sqlite3', browser)
-            register_flow_tools(server, flow_queue, paths)
+                                         absolute_workspace_for=absolute_workspace_for, snapshots=snapshots)
+        transports.extend(attach_mcp_providers(server, development))
         if tasks is not None and task_home is not None:
             tasks.register(server, jobs)
             register_agent_workflow(server, tasks, git_diff)
-            serena = next((item for item in development.providers if item.name == 'serena'
-                           and item.command is not None and '--project' in item.args), None)
-            if serena is not None:
-                serena_pool = register_task_serena(server, tasks, serena, task_home)
     return server
 
 
 def register_local_files(server, protected_paths: tuple[Path, ...], state_dirs: tuple[Path, ...], worktrees: Path | None,
-                         install: tuple[Path, Path | None], tasks, *, backup_dir: Path | None = None):
+                         install: tuple[Path, Path | None], tasks, *, backup_dir: Path | None = None, snapshots=None):
     def select(path: str, *, write: bool = False) -> tuple[Workspace, str]:
         absolute = PureWindowsPath(path)
         if not absolute.is_absolute() or re.fullmatch(r'[A-Za-z]:', absolute.drive) is None:
@@ -388,7 +322,8 @@ def register_local_files(server, protected_paths: tuple[Path, ...], state_dirs: 
         with access_write(workspace.resolve(relative)) if write else nullcontext():
             yield workspace, relative
 
-    register_file_operations(server, select, access_write, WORKSPACE_WRITE_LOCK, backup_dir=backup_dir)
+    register_file_operations(server, select, access_write, WORKSPACE_WRITE_LOCK, backup_dir=backup_dir,
+                             snapshots=snapshots)
 
     @server.tool(annotations=READ_ONLY)
     def list_local_directory(path: str | None = None) -> list[str]:
@@ -447,318 +382,6 @@ def register_local_files(server, protected_paths: tuple[Path, ...], state_dirs: 
         return ToolResult(content=[TextContent(text=f'{target.name} ({mime_type}, {len(data)} bytes)'), attachment])
 
     return absolute_workspace_for
-
-
-class _SerenaSession:
-    def __init__(self, key: tuple[str, str], task_id: str, root: Path,
-                 home: tempfile.TemporaryDirectory[str], transport, loop: asyncio.AbstractEventLoop):
-        self.key = key
-        self.task_id = task_id
-        self.root = root
-        self.home = home
-        self.transport = transport
-        self.loop = loop
-        self.lock = asyncio.Lock()
-        self.closed = False
-
-
-class TaskSerenaPool:
-    """Keep Serena stdio sessions warm per (task_id, worktree) and clean them up on task end or shutdown."""
-
-    def __init__(self, source, task_home: Path, *, max_sessions: int = 4, transport_factory=None):
-        self.source = source
-        self.task_home = task_home
-        self.max_sessions = max_sessions
-        self._transport_factory = transport_factory or StdioTransport
-        self._map_lock = Lock()
-        self._sessions: OrderedDict[tuple[str, str], _SerenaSession] = OrderedDict()
-        self._bg_tasks: set[asyncio.Task] = set()
-
-    def _make_session(self, key: tuple[str, str], task_id: str, root: Path,
-                      loop: asyncio.AbstractEventLoop) -> _SerenaSession:
-        args = list(self.source.args)
-        args[args.index('--project') + 1] = str(root)
-        home = tempfile.TemporaryDirectory(dir=self.task_home, prefix='task-serena-')
-        try:
-            project_data = Path(home.name) / 'project'
-            project_data.mkdir()
-            (Path(home.name) / 'serena_config.yml').write_text(
-                'projects: []\ntrusted_project_path_patterns: []\n'
-                f'project_serena_folder_location: {json.dumps(project_data.as_posix(), ensure_ascii=False)}\n',
-                encoding='utf-8',
-            )
-            transport = self._transport_factory(
-                str(self.source.command), args,
-                env={**self.source.env, 'SERENA_HOME': home.name},
-                cwd=str(self.source.command.parent),
-                keep_alive=True,
-            )
-        except BaseException:
-            home.cleanup()
-            raise
-        return _SerenaSession(key, task_id, root, home, transport, loop)
-
-    async def _close_session(self, session: _SerenaSession) -> None:
-        async with session.lock:
-            if session.closed:
-                return
-            session.closed = True
-            try:
-                await session.transport.close()
-            except Exception as error:
-                logging.getLogger(__name__).warning('Task Serena transport close failed: %s', error)
-            finally:
-                try:
-                    session.home.cleanup()
-                except OSError:
-                    pass
-
-    def _get_or_create(self, task_id: str, root: Path,
-                       loop: asyncio.AbstractEventLoop) -> tuple[_SerenaSession, list[_SerenaSession]]:
-        key = (task_id, os.path.normcase(str(root)))
-        evicted: list[_SerenaSession] = []
-        with self._map_lock:
-            session = self._sessions.get(key)
-            if session is not None and not session.closed and session.loop is loop:
-                self._sessions.move_to_end(key)
-                return session, evicted
-            if session is not None:
-                evicted.append(self._sessions.pop(key))
-            while len(self._sessions) >= self.max_sessions:
-                _, oldest = self._sessions.popitem(last=False)
-                evicted.append(oldest)
-            created = self._make_session(key, task_id, root, loop)
-            self._sessions[key] = created
-            return created, evicted
-
-    async def call(self, task_id: str, workspace, operation: str, arguments: dict) -> str:
-        loop = asyncio.get_running_loop()
-        while True:
-            session, evicted = self._get_or_create(task_id, workspace.root, loop)
-            for stale in evicted:
-                await self._close_session(stale)
-            async with session.lock:
-                if session.closed:
-                    continue
-                try:
-                    async with Client(session.transport, timeout=45) as client:
-                        result = await client.call_tool(operation, arguments)
-                        return '\n'.join(item.text for item in result.content if hasattr(item, 'text'))
-                except BaseException as error:
-                    # Evict broken transport on transport/connection failure while preserving normal ToolError.
-                    if not isinstance(error, ToolError):
-                        with self._map_lock:
-                            if self._sessions.get(session.key) is session:
-                                del self._sessions[session.key]
-                        session.closed = True
-                        try:
-                            await session.transport.close()
-                        except Exception:
-                            pass
-                        finally:
-                            try:
-                                session.home.cleanup()
-                            except OSError:
-                                pass
-                    raise
-
-    def _pop_task_sessions(self, task_id: str) -> list[_SerenaSession]:
-        with self._map_lock:
-            keys = [key for key, sess in self._sessions.items() if sess.task_id == task_id]
-            return [self._sessions.pop(key) for key in keys]
-
-    def schedule_evict_task(self, task_id: str) -> None:
-        sessions = self._pop_task_sessions(task_id)
-        if not sessions:
-            return
-        try:
-            running_loop = asyncio.get_running_loop()
-        except RuntimeError:
-            running_loop = None
-        for session in sessions:
-            if session.loop.is_closed():
-                try:
-                    session.home.cleanup()
-                except OSError:
-                    pass
-                continue
-            if running_loop is session.loop:
-                task = session.loop.create_task(self._close_session(session))
-                self._bg_tasks.add(task)
-                task.add_done_callback(self._bg_tasks.discard)
-            else:
-                asyncio.run_coroutine_threadsafe(self._close_session(session), session.loop)
-
-    async def close_task(self, task_id: str) -> None:
-        for session in self._pop_task_sessions(task_id):
-            await self._close_session(session)
-
-    @staticmethod
-    def _discover_diagnostic_paths(workspace, limit: int) -> list[str]:
-        candidates: list[str] = []
-        try:
-            base, environment = _git_repo_context(workspace)
-            code, output, _ = _run([*base, 'status', '--porcelain=v2', '-z', '--untracked-files=all', '--',
-                                    ':(exclude,icase,glob)**/.local/**'], workspace.root, env=environment)
-            if code == 0:
-                parsed = _parse_porcelain_v2(output)
-                for group in (parsed['staged'], parsed['unstaged'], parsed['conflicts']):
-                    for item in group:
-                        candidates.append(item['path'])
-                candidates.extend(parsed['untracked'])
-        except (OSError, ValueError):
-            pass
-
-        if not candidates:
-            code_exts = {'.py', '.ts', '.tsx', '.js', '.jsx', '.go', '.rs', '.java', '.kt', '.cs', '.cpp', '.c', '.h'}
-            for current, dirs, filenames in os.walk(workspace.root, followlinks=False):
-                cur_path = Path(current)
-                dirs[:] = sorted(
-                    d for d in dirs
-                    if d.casefold() not in PROTECTED and not d.startswith('.')
-                    and d not in {'node_modules', '__pycache__', 'dist', 'build', 'target', 'venv', '.venv'}
-                )
-                for filename in sorted(filenames):
-                    if Path(filename).suffix.casefold() in code_exts:
-                        rel = (cur_path / filename).relative_to(workspace.root).as_posix()
-                        candidates.append(rel)
-                        if len(candidates) >= limit * 2:
-                            break
-                if len(candidates) >= limit * 2:
-                    break
-
-        selected: list[str] = []
-        seen: set[str] = set()
-        for raw in candidates:
-            try:
-                rel, target = _project_path(workspace, raw)
-            except (OSError, ValueError):
-                continue
-            if not target.is_file():
-                continue
-            key = rel.casefold()
-            if key in seen:
-                continue
-            seen.add(key)
-            selected.append(rel)
-            if len(selected) >= limit:
-                break
-        return selected
-
-    async def workspace_diagnostics(self, task_key: str, workspace, arguments: dict) -> str:
-        limit = arguments.get('limit', 20)
-        if not isinstance(limit, int) or not 1 <= limit <= 20:
-            raise ValueError('Use limit between 1 and 20 for get_workspace_diagnostics.')
-        min_severity = arguments.get('min_severity', 2)
-        if not isinstance(min_severity, int) or not 1 <= min_severity <= 4:
-            raise ValueError('Use min_severity between 1 (Error) and 4 (Hint).')
-
-        raw_paths = arguments.get('paths')
-        if raw_paths is not None:
-            if not isinstance(raw_paths, list) or not 1 <= len(raw_paths) <= 20 or not all(
-                isinstance(item, str) and item for item in raw_paths
-            ):
-                raise ValueError('Provide 1 to 20 relative file paths in paths.')
-            paths = []
-            for item in raw_paths[:limit]:
-                rel, target = _project_path(workspace, item)
-                if not target.is_file():
-                    raise ValueError(f'File not found for diagnostics: {item}')
-                paths.append(rel)
-        else:
-            paths = self._discover_diagnostic_paths(workspace, limit)
-
-        if not paths:
-            return json.dumps({'files_checked': [], 'diagnostics': {}, 'errors': {}}, ensure_ascii=False)
-
-        loop = asyncio.get_running_loop()
-        while True:
-            session, evicted = self._get_or_create(task_key, workspace.root, loop)
-            for stale in evicted:
-                await self._close_session(stale)
-            async with session.lock:
-                if session.closed:
-                    continue
-                diagnostics: dict[str, str] = {}
-                errors: dict[str, str] = {}
-                try:
-                    async with Client(session.transport, timeout=60) as client:
-                        for rel in paths:
-                            try:
-                                result = await client.call_tool('get_diagnostics_for_file', {
-                                    'relative_path': rel, 'min_severity': min_severity,
-                                })
-                                diagnostics[rel] = '\n'.join(
-                                    item.text for item in result.content if hasattr(item, 'text')
-                                )
-                            except ToolError as error:
-                                errors[rel] = str(error)
-                except BaseException as error:
-                    if not isinstance(error, ToolError):
-                        with self._map_lock:
-                            if self._sessions.get(session.key) is session:
-                                del self._sessions[session.key]
-                        session.closed = True
-                        try:
-                            await session.transport.close()
-                        except Exception:
-                            pass
-                        finally:
-                            try:
-                                session.home.cleanup()
-                            except OSError:
-                                pass
-                    raise
-                return json.dumps(
-                    {'files_checked': paths, 'diagnostics': diagnostics, 'errors': errors},
-                    ensure_ascii=False,
-                )
-
-    async def close_all(self) -> None:
-        with self._map_lock:
-            sessions = list(self._sessions.values())
-            self._sessions.clear()
-        for session in sessions:
-            await self._close_session(session)
-        if self._bg_tasks:
-            pending = tuple(self._bg_tasks)
-            await asyncio.gather(*pending, return_exceptions=True)
-
-
-SERENA_OPERATION = Literal[
-    'find_symbol', 'find_referencing_symbols', 'get_diagnostics_for_file', 'get_symbols_overview',
-    'find_declaration', 'find_implementations',
-    'rename_symbol', 'replace_symbol_body', 'insert_before_symbol', 'insert_after_symbol', 'safe_delete_symbol',
-    'get_workspace_diagnostics',
-]
-
-
-def register_task_serena(server, tasks, source, task_home: Path) -> TaskSerenaPool:
-    pool = TaskSerenaPool(source, task_home)
-    if hasattr(tasks, 'on_task_ended'):
-        tasks.on_task_ended(pool.schedule_evict_task)
-
-    @server.tool(annotations={'readOnlyHint': False, 'idempotentHint': False,
-                              'destructiveHint': True, 'openWorldHint': False})
-    async def task_serena(operation: SERENA_OPERATION, arguments: dict | None = None,
-                          task_id: str | None = None, project_id: str | None = None) -> str:
-        """Run Serena symbol navigation, workspace diagnostics, or semantic refactoring in a task worktree or default workspace."""
-        arguments = arguments or {}
-        if operation == 'get_workspace_diagnostics':
-            if 'get_diagnostics_for_file' not in source.tools:
-                raise ValueError('Serena diagnostics are disabled for this service.')
-            with tasks.workspace_for(task_id, project_id, write=False) as workspace:
-                return await pool.workspace_diagnostics(task_id or '__default__', workspace, arguments)
-        if operation not in source.tools:
-            raise ValueError('That Serena operation is disabled for this service.')
-        is_write = operation in SERENA_WRITE_TOOLS
-        lock = WORKSPACE_WRITE_LOCK if is_write else nullcontext()
-        with tasks.workspace_for(task_id, project_id, write=is_write) as workspace, lock:
-            if arguments.get('relative_path') is not None:
-                workspace.resolve(arguments['relative_path'])
-            return await pool.call(task_id or '__default__', workspace, operation, arguments)
-
-    return pool
 
 
 def find_git_bash() -> Path:
@@ -904,8 +527,7 @@ def serve(workspace: Workspace, bash: Path, state: Path, port: int, *, unattende
         key = read_connection_key(state / 'connection-key')
         access_path = state / 'access.toml'
         initialize_access_file(access_path)
-        server = new_server(workspace, bash, desktop=development.surface.desktop_rpa,
-                            unattended_bash=unattended_bash, development=development,
+        server = new_server(workspace, bash, unattended_bash=unattended_bash, development=development,
                             task_home=state / 'agent-tasks', access_path=access_path, secondary_shell=secondary_shell,
                             job_receipt_db=state / 'job-receipts.sqlite3')
         oauth = None
