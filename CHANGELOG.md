@@ -3,9 +3,8 @@
 ## 0.3.19 · 2026-12-25
 
 - **外发密钥屏蔽：** 新增 `secret_redaction.py` 中间件，工具结果中的常见密钥（OpenAI/Anthropic/Google/GitHub/AWS/Slack、JWT、Bearer/Basic 认证头、`password=` 等赋值、PEM 私钥块）在发送给模型前统一替换为 `[REDACTED:<类型>]`；`read_file` 等文本工具和结构化结果同样生效。
-- **快照撤销 / undo：** 新增 `snapshot_store.py` 与 `list_changes`、`undo_last_change` 工具。文件编辑、应用补丁、删除、移动、重命名、Git 还原在改动前保存有界快照（单次最多 4000 文件 / 64 MiB），后台命令执行前记录工作区快照，存放在系统临时目录 `%TEMP%/gemini-web-mcp-snapshots`；一次撤销可恢复被改文件并删除新建文件。快照自动清理：保留最新 5 个范围、24 小时过期、总量 256 MiB 上限，超出时删除最旧范围，启动时清除崩溃遗留的孤立目录。
 - **功能精简：** 移除本机 Skill 发现与路由（`skill_router.py`、`SKILL-ROUTING.md`、`CODE-REVIEW.md` 及 `list_skills` 等工具）、Serena 集成（`[serena]` 配置、`task_serena` 会话池）、Google Flow 生图（`flow_*.py`）、Windows MCP 桌面工具（`windows-mcp.toml`、`[surface]`），并从 `requirements.txt` 移除 `windows-mcp` 与 `playwright` 依赖；`[[mcp]]` 白名单方式的自定义 MCP 保留。
-- **权限与版本：** `access_policy.py` 同步移除上述工具分类并加入 `list_changes`、`undo_last_change`；版本升至 `0.3.19`。
+- **权限与版本：** `access_policy.py` 同步移除上述工具分类；版本升至 `0.3.19`。
 
 ## 0.3.18 · 2026-12-25
 
@@ -67,7 +66,7 @@
 - 后台作业支持跨对话找回、请求标识去重和重启后回执。记录保留七天，历史作业不自动运行。
 - 独立 Chrome DevTools 会话默认后台运行；Windows-MCP 0.9.1 的观察工具与鼠标键盘输入分开锁定。
 - 新增多文件分段读取、精确文本编辑预览、备份和差异，覆盖项目路径和已授权的 Windows 绝对路径。
-- 增加分层连接诊断和独立 OAuth 配对、续期及撤销。原 HTTPS 连接入口可继续使用。
+- 增加分层连接诊断和独立 OAuth 配对与续期。原 HTTPS 连接入口可继续使用。
 
 ## 0.3.8 · 2026-12-08
 
@@ -102,7 +101,7 @@
 
 - 新增本机文件复制、移动和重命名，保留二进制内容并保护已有目标文件。
 - 新增 Windows 本机图片 OCR 和 PDF 分页正文读取。
-- 新增本机 `access.toml`，可分别撤销文件读取、文件写入和命令执行。保存后，新调用即时使用最新权限。
+- 新增本机 `access.toml`，可分别关闭文件读取、文件写入和命令执行。保存后，新调用即时使用最新权限。
 
 ## 0.3.1 · 2026-12-03
 
