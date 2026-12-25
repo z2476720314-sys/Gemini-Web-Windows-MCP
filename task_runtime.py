@@ -43,6 +43,10 @@ class TaskRuntime:
         self.job_tasks: dict[str, str] = {}
         self.job_trees: dict[str, str] = {}
         self.jobs = None
+        self._task_ended_callbacks: list = []
+
+    def on_task_ended(self, callback) -> None:
+        self._task_ended_callbacks.append(callback)
 
     def start(self, summary, project_ids, multi_file=False, carry_files=None, request_id=None):
         carry_files = {key: sorted(set(values)) for key, values in (carry_files or {}).items()}
@@ -212,7 +216,13 @@ class TaskRuntime:
                 raise ValueError('The task workspaces could not all be reconciled for review.')
             view['task'] = self.store.finish_task(task_id, status, summary=summary)
             view['verified_jobs'] = list(dict.fromkeys(verification_jobs))
-            return view
+            callbacks = tuple(self._task_ended_callbacks)
+        for callback in callbacks:
+            try:
+                callback(task_id)
+            except Exception:
+                pass
+        return view
 
     def reconcile_before_close(self):
         with self.guard:
@@ -240,12 +250,15 @@ class TaskRuntime:
 
         @server.tool(annotations=READ_ONLY)
         def resume_task(project_id: str | None = None, task_id: str | None = None) -> dict:
-            """Find the one unfinished task, or return candidate IDs when a selection is needed."""
+            """Find the one unfinished task with its checkpoints, next_step, Git state and known jobs.
+            Call this first when the user says continue or a turn was cut off by a tool-call limit."""
             return self.resume(project_id, task_id)
 
         @server.tool(annotations=CHANGING)
         def checkpoint_task(task_id: str, note: str, next_step: str, checks: list[str] | None = None) -> dict:
-            """Save a concise task checkpoint and actual verification results without chat history or credentials."""
+            """Save a concise task checkpoint and actual verification results without chat history or credentials.
+            Call after each verified milestone, before a long job, or before a turn may be cut off;
+            next_step must be one concrete next action."""
             return self.store.checkpoint(task_id, note, next_step, checks=list(checks or ()))
 
         @server.tool(annotations=CHANGING)

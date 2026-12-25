@@ -1,5 +1,43 @@
 # 更新记录
 
+## 0.3.18 · 2026-12-25
+
+- **桌面端入口已切换为 Tailscale Funnel：** 本机默认固定 HTTPS 地址改为 `https://<本机名>.<tailnet>.ts.net/<连接密钥>/mcp`，不再依赖 tunnl.gg SSH 隧道；`tunnl.gg` 保留为可选提供方。Funnel 配置由自动启动的 Tailscale Windows 服务持久保存，不需要保持 Tailscale 托盘或窗口打开。
+- **Tailscale Funnel 隧道：** 新增 `tailscale_tunnel.py`，通过 `tailscale funnel --bg --yes <port>` 暴露本机回环端口，从 `tailscale status --json` 读取固定 `*.ts.net` 地址，并定期核对 Funnel 配置；检测到已有其他服务的 Funnel 时标记致命错误，退出时只关闭自己启用的 Funnel。`development_config.py` 的 `[desktop]` 新增 `provider = 'tunnl' | 'tailscale'`（未写 `provider` 但有 `identity` 时沿用 `tunnl`），`bridge.py` 按提供方启动对应隧道。`http_app` 新增 `public_host` 参数，把固定 HTTPS 域名加入 legacy 路由的 Host 白名单，修复 Funnel 转发下 MCP initialize 返回 421 的问题。
+- **配置切换：** 本机 `.local/development.toml` 改用 `provider = 'tailscale'`，`development.example.toml` 与 README 补充 Tailscale Funnel 接入步骤和后台运行说明。
+
+## 0.3.17 · 2026-12-25
+
+- **等待写放大修复：** `job_status` 的 `wait_seconds` 等待循环只在作业状态变化和返回前更新任务作业记录，不再每 0.2 秒触发一次任务写事务。
+
+## 0.3.16 · 2026-12-25
+
+- **续做协议：** `bridge.py` 的 `TASK_INSTRUCTIONS` 明确工具调用上限或用户说「继续」后的流程：先 `resume_task` 读取最新 `next_step`，不重复已完成步骤；每个可验证里程碑、启动长作业前或结束未完成回合前调用 `checkpoint_task`。同步补充 `resume_task`、`checkpoint_task` 工具说明与 README。
+- **减少轮询调用：** `job_status` 新增 `wait_seconds`（0–60），可在一次调用内等待运行中的作业完成后再返回状态与输出。
+
+## 0.3.15 · 2026-12-25
+
+- **隧道非致命启动：** `desktop_tunnel.py` 首次连接失败不再直接终止服务或让 `bridge.py` 启动退出；启动等待超时或致命 SSH 错误时返回空地址并继续在后台重连，`/healthz` 始终反映本机服务状态并附带 `tunnel` 字段，避免 watchdog 因隧道断线重启本机服务。首次就绪时通过 `on_ready` 回调写入 `.local/desktop-link.txt`，该文件在退出时保留供下次启动提前恢复 OAuth 地址。
+- **权限默认拒绝：** `access_policy.py` 将未分类工具的默认权限改为要求 `file_read`、`file_write`、`commands` 全部开启，并补齐桌面工具与 `prepare_development_task`、`get_local_access` 的分类。
+- **配置清理：** 移除本机 `.local/development.toml` 中不存在的 `lint-and-validate` Skill 路径。
+
+## 0.3.14 · 2026-12-25
+
+- **文件发现与元信息（第一步）：** 新增 `glob_files`（支持通配符、深度限制与忽略规则，优先调用 `rg` 并提供无 `rg` 时的防符号链接安全回退）和 `file_stat`（批量查看文件大小、行数、换行符、BOM 与二进制标识，拦截硬链接越界泄露）。
+- **原子多块编辑与 Git 只读查询（第一步）：** 新增 `replace_text_blocks` 支持单文件 1–32 处非重叠字面量原子预览/替换并保留 BOM/CRLF；抽取公共安全上下文 `_git_repo_context`，新增结构化 `git_status` 与 `git_log`；修复 `bridge.py` 的 Bash 探测逻辑，在缺少 MSYS2 Bash 时自动回退到 Git Bash（`find_preferred_bash`）。
+- **备份还原、文件管理与补丁增强（第二步）：** `_commit_text_edit` 新增 `meta.json` 校验元数据并暴露 `restore_text_backup`（支持冲突检测、强覆盖及恢复已删文件）；在工作区/任务树内新增 `move_workspace_file` 与 `delete_workspace_file`，在本机绝对路径侧新增带备份的 `delete_local_file`；扩展 `apply_patch` 支持文件删除与重命名（含纯重命名和空文件删除）。
+- **全量作业日志检索、Serena 热复用与 DevTools 补齐（第三步）：** `jobs.py` 增加基于 `SpooledTemporaryFile` 的全量日志缓冲（上限 8 MiB）及 `search_job_output` 工具，突破 64 KiB 尾部窗口限制；`bridge.py` 新增 `TaskSerenaPool` 按 `(task_id, worktree)` 复用 `keep_alive=True` 的 Serena 会话，并在 `finish_task` / `cancel_task`（通过 `TaskRuntime.on_task_ended`）及服务退出时自动释放；`.local/development.toml` 为 `chrome_devtools` 白名单补充 `get_network_request`、`get_console_message`、`press_key`、`hover`、`handle_dialog`（保留 `--no-javascript-evaluation`）。
+- **语义重构、工作区诊断、交互式作业、Git 闭环与工具面裁剪（第四步）：** 扩展 Serena 白名单支持 `find_declaration`、`find_implementations` 及 5 项语义重构（`rename_symbol`、`replace_symbol_body`、`insert_before_symbol`、`insert_after_symbol`、`safe_delete_symbol`），并在统一入口 `task_serena`（现支持省略 `task_id` 操作默认工作区）中新增批量 `get_workspace_diagnostics`；新增 `git_blame` 与带自动备份的 `git_revert_file`；`start_job` 新增 `interactive=true` 模式并暴露 `send_job_input` 支持向运行中进程写入标准输入与关闭 stdin（EOF）；`.local/development.toml` 为 `chrome_devtools` 补齐 `upload_file` 与 `evaluate_script`（移除 `--no-javascript-evaluation`）；新增 `[surface]` 配置段（`desktop_rpa`、`direct_serena`、`flow_images`）按场景裁剪工具面，本机默认关闭重复的顶层 `serena_*` 透传以降低上下文占用。
+- **权限与回归验证：** 在 `access_policy.py` 为全部新增工具与 `task_serena` 读写操作补齐细粒度权限控制；新增 `test_project_upgrades.py`、`test_phase3_upgrades.py`、`test_phase4_upgrades.py`，全量 17 个测试文件全部通过。
+
+## 0.3.13 · 2026-12-16
+
+- **Skill 路由：** 新增 `skill_router.py` 与 `route_skill`、`read_skill_router`、`skill_router_catalog` 三个工具，按本机 `_ROUTER.md` 意图表匹配 Skill，支持中文整词与汉字二元组混合评分、别名双向解析及目录实况对账；新增 `CODE-REVIEW.md`、`SKILL-ROUTING.md` 说明。
+- **看门狗：** 新增 `watchdog.py`、`watchdog_ctl.py`、`watchdog.cmd`、`watchdog-silent.vbs`、`install-watchdog-task.ps1` 与 `WATCHDOG.md`，为 `bridge.py` 提供健康探测、故障分层重启、熔断冷却、暂停/恢复和登录自启，支持无窗口后台运行。
+- 修复 `tunnl.gg` SSH 隧道断线重连 3 次后永久退出导致公网 MCP 失效的问题，改为有上限指数退避持续重连，并在 `/healthz` 中联动上报隧道致命故障或超期断连状态。
+- 新增 SSH 客户端异常崩溃（如 MSYS2 `0xC0000142`）自动回退到系统原生 OpenSSH 客户端的机制，并复用单个 `tunnl-ssh.conf` 避免临时配置堆积。
+- 修复 `bridge.py` 命令行入口未启用 `--stop-file` 优雅停机监听的问题，并修复看门狗冷却期重复刷事件与每轮覆写 `watchdog-child.json` 的缺陷。
+
 ## 0.3.12 · 2026-12-09
 
 - 新增 Google Flow Agent 多场景作业，按场景保留媒体 ID，在独立项目生成并下载一个原图 ZIP。

@@ -30,4 +30,11 @@
 # env_vars = ['INDEX_API_TOKEN']
 
 # [desktop]
+# provider = 'tunnl'      # tunnl.gg SSH tunnel; requires identity
 # identity = 'desktop_ed25519'
+# provider = 'tailscale'  # Tailscale Funnel; requires Tailscale signed in and Funnel enabled
+
+# [surface]
+# desktop_rpa = true    # 纯编程场景可设为 false，隐藏 10 个桌面 RPA 工具
+# direct_serena = false # 设为 false 仅保留统一 task_serena，避免与顶层 serena_* 重复
+# flow_images = true    # 纯编程场景可设为 false，隐藏 Flow 生图工具

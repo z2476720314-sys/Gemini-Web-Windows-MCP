@@ -15,10 +15,20 @@ from fastmcp.server.providers.proxy import ProxyProvider
 from fastmcp.server.transforms import Transform
 from pydantic import Field
 
+from skill_router import RouterSkills
+
 
 READ_ONLY = {'readOnlyHint': True, 'idempotentHint': True, 'openWorldHint': False}
 SKILL_TEXT_LIMIT = 128 * 1024
-SERENA_TOOLS = ('find_symbol', 'find_referencing_symbols', 'get_diagnostics_for_file', 'get_symbols_overview')
+SERENA_READ_TOOLS = (
+    'find_symbol', 'find_referencing_symbols', 'get_diagnostics_for_file',
+    'get_symbols_overview', 'find_declaration', 'find_implementations',
+)
+SERENA_WRITE_TOOLS = (
+    'rename_symbol', 'replace_symbol_body', 'insert_before_symbol',
+    'insert_after_symbol', 'safe_delete_symbol',
+)
+SERENA_TOOLS = (*SERENA_READ_TOOLS, *SERENA_WRITE_TOOLS)
 LOGGER = logging.getLogger(__name__)
 
 
@@ -27,7 +37,15 @@ DEVELOPMENT_INSTRUCTIONS = (
     'Its read-only prepare_development_task tool maps a classified local development intent '
     'to enabled skills and project tools without editing files or running commands. '
     'It can search the configured local .agent or .agents Skill directories with search_skills '
-    'and load a chosen SKILL.md or its references in place with read_skill.'
+    'and load a chosen SKILL.md or its references in place with read_skill. '
+    'For every incoming user request, call route_skill first: it matches the request against the '
+    'local _ROUTER.md intent table and returns the skills to load, already checked against what the '
+    'host can actually load. Read the whole decision table with read_skill_router, and audit router '
+    'drift against the live catalog with skill_router_catalog. '
+    'When the user asks to review, audit, or inspect code, call the Serena MCP tools directly '
+    '(serena_get_symbols_overview, serena_find_symbol, serena_find_referencing_symbols, '
+    'serena_get_diagnostics_for_file) and review with symbol-level evidence rather than skimming '
+    'whole files; route_skill reports that workflow under code_review.'
 )
 
 
@@ -44,12 +62,22 @@ class McpSource:
 
 
 @dataclass(frozen=True)
+class SurfaceConfig:
+    desktop_rpa: bool = True
+    direct_serena: bool = True
+    flow_images: bool = True
+
+
+@dataclass(frozen=True)
 class DevelopmentConfig:
     skills: dict[str, Path] = field(default_factory=dict)
+    skill_roots: tuple[Path, ...] = ()
     providers: tuple[McpSource, ...] = ()
     desktop_identity: Path | None = None
     projects: dict[str, Path] = field(default_factory=dict)
     local_files: bool = False
+    surface: SurfaceConfig = field(default_factory=SurfaceConfig)
+    desktop_provider: str | None = None
 
 
 def is_within(path: PurePath, root: PurePath) -> bool:
@@ -133,6 +161,7 @@ def load_development_config(path: Path, workspace: Path) -> DevelopmentConfig:
     roots = document.get('skill_catalog', {}).get('roots', [])
     if not isinstance(roots, list) or any(not isinstance(root, str) or not root for root in roots):
         raise ValueError('Skill catalog roots must be a list of directory paths.')
+    catalog_roots = []
     for location in roots:
         try:
             library = (base / location).resolve(strict=True)
@@ -141,6 +170,7 @@ def load_development_config(path: Path, workspace: Path) -> DevelopmentConfig:
             continue
         if not library.is_dir():
             raise ValueError('A configured Skill catalog root is not a directory.')
+        catalog_roots.append(library)
         for folder in sorted(library.iterdir(), key=lambda path: path.name.casefold()):
             if folder.name.startswith('.') or folder.name in skills or not folder.is_dir():
                 continue
@@ -205,10 +235,20 @@ def load_development_config(path: Path, workspace: Path) -> DevelopmentConfig:
     for item in providers:
         if item.command is not None and not item.command.is_file():
             raise ValueError(f'The configured MCP executable for {item.name!r} does not exist.')
-    identity = document.get('desktop', {}).get('identity')
+    desktop = document.get('desktop', {})
+    if not isinstance(desktop, dict):
+        raise ValueError('Use a [desktop] table for the desktop tunnel settings.')
+    provider = desktop.get('provider')
+    identity = desktop.get('identity')
+    if provider is None:
+        provider = 'tunnl' if identity else None
+    elif provider not in ('tunnl', 'tailscale'):
+        raise ValueError("Use 'tunnl' or 'tailscale' for [desktop].provider.")
     desktop_identity = _host_path(base, workspace, identity, 'Desktop tunnel identity') if identity else None
     if desktop_identity is not None and not desktop_identity.is_file():
         raise ValueError('The configured desktop tunnel identity does not exist.')
+    if provider == 'tunnl' and desktop_identity is None:
+        raise ValueError('The tunnl desktop tunnel requires [desktop].identity.')
     projects = {}
     service_files = Path(__file__).resolve().parent
     protected_paths = (base, service_files, desktop_identity, *(item.command for item in providers))
@@ -223,7 +263,19 @@ def load_development_config(path: Path, workspace: Path) -> DevelopmentConfig:
     local_files = document.get('local_files', {})
     if not isinstance(local_files, dict) or not isinstance(local_files.get('enabled', False), bool):
         raise ValueError('Use a boolean enabled value under [local_files].')
-    return DevelopmentConfig(skills, tuple(providers), desktop_identity, projects, local_files.get('enabled', False))
+    raw_surface = document.get('surface', {})
+    if not isinstance(raw_surface, dict):
+        raise ValueError('Use a [surface] table with boolean switches.')
+    allowed_surface = {'desktop_rpa', 'direct_serena', 'flow_images'}
+    unknown_surface = sorted(set(raw_surface) - allowed_surface)
+    if unknown_surface:
+        raise ValueError(f'Unknown [surface] option(s): {", ".join(unknown_surface)}.')
+    for key, value in raw_surface.items():
+        if not isinstance(value, bool):
+            raise ValueError(f'Use a boolean value for [surface].{key}.')
+    surface = SurfaceConfig(**raw_surface)
+    return DevelopmentConfig(skills, tuple(catalog_roots), tuple(providers), desktop_identity, projects,
+                             local_files.get('enabled', False), surface, provider)
 
 
 def skill_description(root: Path) -> str:
@@ -255,9 +307,20 @@ def skill_description(root: Path) -> str:
 
 
 def register_skill_tools(server, config: DevelopmentConfig) -> None:
+    routers = [RouterSkills(root, config.skills) for root in config.skill_roots]
+    routers = [router for router in routers if router.available()]
+
+    def router_aliases() -> dict[str, str]:
+        """Directory -> call name, from whichever router document is present."""
+        for router in routers:
+            aliases = router.table().aliases
+            if aliases:
+                return dict(aliases)
+        return {}
+
     @server.tool(annotations=READ_ONLY)
     def prepare_development_task(
-        intent: Annotated[Literal['inspect', 'debug', 'edit', 'debug_edit', 'verify', 'other'],
+        intent: Annotated[Literal['inspect', 'debug', 'edit', 'debug_edit', 'verify', 'review', 'other'],
                           Field(description='User-authorized local intent; other for generic questions or non-local work.')],
         allow_commands: Annotated[bool, Field(description='False when the user excludes command-backed tools.')],
     ) -> dict:
@@ -267,20 +330,32 @@ def register_skill_tools(server, config: DevelopmentConfig) -> None:
         debug = intent in ('debug', 'debug_edit')
         edit = intent in ('edit', 'debug_edit')
         verify = intent == 'verify'
+        review = intent == 'review'
 
         skills = [name for name, enabled in (
             ('systematic-debugging', debug),
             ('test-driven-development', edit and allow_commands),
             ('lint-and-validate', (edit or verify) and allow_commands),
+            ('requesting-code-review', review),
+            ('review-agent', review),
         ) if enabled and name in config.skills]
         tools = ['project_info', 'list_directory', 'read_lines']
         serena = next((source for source in config.providers if source.name == 'serena'), None)
         if allow_commands:
             tools.append('search_code')
-        if allow_commands and serena is not None:
-            tools.extend(f'serena_{name}' for name in SERENA_TOOLS if name in serena.tools and (
-                name != 'get_diagnostics_for_file' or debug
-            ))
+        # A review is symbol-driven: Serena is the reviewer, so its tools are
+        # offered regardless of the command switch (they never run a shell).
+        if serena is not None and (review or allow_commands):
+            if config.surface.direct_serena:
+                tools.extend(f'serena_{name}' for name in SERENA_READ_TOOLS if name in serena.tools and (
+                    name != 'get_diagnostics_for_file' or (debug or review)
+                ))
+                if edit:
+                    tools.extend(f'serena_{name}' for name in SERENA_WRITE_TOOLS if name in serena.tools)
+            else:
+                tools.append('task_serena')
+        if review:
+            tools.extend(('git_diff', 'read_files_batch'))
         if edit and allow_commands:
             tools.append('apply_patch')
         if edit and not allow_commands:
@@ -319,8 +394,18 @@ def register_skill_tools(server, config: DevelopmentConfig) -> None:
 
     @server.tool(annotations=READ_ONLY)
     def read_skill(name: str, reference: str = 'SKILL.md') -> str:
-        """Read an enabled local SKILL.md or a relative text reference from the same skill folder."""
+        """Read an enabled local SKILL.md or a relative text reference from the same skill folder.
+
+        Accepts either the directory name or the call name the router uses, so
+        a routed result such as ``grill-me`` loads the ``grilling`` folder.
+        """
         root = config.skills.get(name)
+        resolved = name
+        if root is None:
+            directory = next((source for source, alias in router_aliases().items() if alias == name), None)
+            if directory is not None:
+                root = config.skills.get(directory)
+                resolved = directory
         if root is None:
             raise ToolError('That local skill is not enabled.')
         relative = PureWindowsPath(reference)
@@ -334,8 +419,83 @@ def register_skill_tools(server, config: DevelopmentConfig) -> None:
         if len(data) > SKILL_TEXT_LIMIT:
             raise ToolError('The skill reference exceeds 128 KiB.')
         text = data.decode('utf-8-sig')
-        LOGGER.info('Read local Skill: %r', name)
+        LOGGER.info('Read local Skill: %r', resolved)
         return text
+
+    @server.tool(annotations=READ_ONLY)
+    def route_skill(request: Annotated[str, Field(min_length=2, max_length=2000)],
+                    limit: Annotated[int, Field(ge=1, le=10)] = 5) -> dict:
+        """Match a user request against the local _ROUTER.md intent table and return loadable skills.
+
+        Call this first for every incoming task, before choosing any skill or
+        tool. Results are cross-checked against the live catalog, so a row that
+        points at a skill the host cannot load is reported with loadable=false.
+        """
+        if not routers:
+            return {'available': False,
+                    'hint': 'No _ROUTER.md under an enabled skill catalog root.',
+                    'matches': []}
+        results = [router.route(request, limit) for router in routers]
+        merged: dict[str, dict] = {}
+        for result in results:
+            for match in result.get('matches', []):
+                known = merged.get(match['skill'])
+                if known is None or match['score'] > known['score']:
+                    merged[match['skill']] = match
+        ordered = sorted(merged.values(), key=lambda item: (-item['score'], item['skill']))[:limit]
+        best = next((item for item in ordered if item['loadable']), None)
+        review = next((result['code_review'] for result in results if result.get('code_review')), None)
+        if review is not None:
+            serena = next((source for source in config.providers if source.name == 'serena'), None)
+            review['serena_available'] = serena is not None
+            if serena is not None:
+                if config.surface.direct_serena:
+                    review['tools'] = [f'serena_{name}' for name in SERENA_READ_TOOLS if name in serena.tools]
+                    review['workflow'] = [step for step in review['workflow']
+                                          if step.split('(')[0] in review['tools']]
+                else:
+                    review['tools'] = ['task_serena']
+                    review['workflow'] = [
+                        'task_serena(operation="get_symbols_overview")',
+                        'task_serena(operation="find_symbol")',
+                        'task_serena(operation="find_referencing_symbols")',
+                        'task_serena(operation="get_workspace_diagnostics")',
+                    ]
+        LOGGER.info('Routed request against %d router(s): matches=%d review=%s',
+                    len(results), len(ordered), bool(review))
+        if review is not None and review.get('serena_available'):
+            guidance = ('Code review detected: call the Serena MCP tools above directly, '
+                        'then report findings with symbol and diagnostic evidence.')
+        elif best:
+            guidance = f"Load it with read_skill(name='{best['skill']}') before acting."
+        else:
+            guidance = 'No loadable match; follow section 4 (fallback) of the router.'
+        return {
+            'available': True,
+            'routers': [result['router'] for result in results],
+            'matches': ordered,
+            'code_review': review,
+            'next': guidance,
+        }
+
+    @server.tool(annotations=READ_ONLY)
+    def read_skill_router() -> str:
+        """Read the full local _ROUTER.md decision table (intent index, rules, and inventory)."""
+        if not routers:
+            raise ToolError('No _ROUTER.md under an enabled skill catalog root.')
+        router = routers[0]
+        text = router.read()
+        LOGGER.info('Read local Skill router: %s', router.path)
+        return text
+
+    @server.tool(annotations=READ_ONLY)
+    def skill_router_catalog() -> dict:
+        """Report how the router document and the live skill catalog disagree."""
+        if not routers:
+            return {'available': False, 'hint': 'No _ROUTER.md under an enabled skill catalog root.'}
+        reports = [router.catalog() for router in routers]
+        LOGGER.info('Reported router catalog state for %d root(s)', len(reports))
+        return reports[0] if len(reports) == 1 else {'roots': reports}
 
 
 class ToolAllowlist(Transform):
@@ -402,6 +562,8 @@ def provider_arguments(item: McpSource, *, flow_debug: bool = False) -> list[str
 def attach_mcp_providers(server, config: DevelopmentConfig, *, flow_profile: Path | None = None) -> list:
     transports = []
     for item in config.providers:
+        if item.builtin_serena and not config.surface.direct_serena:
+            continue
         transport: StdioTransport | StreamableHttpTransport
         if item.command is not None:
             args = provider_arguments(item, flow_debug=flow_profile is not None and item.flow_profile == flow_profile)
