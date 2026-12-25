@@ -2,7 +2,7 @@
 
 Gemini 可以通过此 MCP 操作 Windows 文件、调用本机开发工具和运行命令。本机默认使用 MSYS2 Bash，PowerShell 7 可独立调用，监听地址为 `127.0.0.1:18768`。
 
-功能包括：固定 HTTPS 入口（Tailscale Funnel / tunnl.gg 可选）、任务工作树与检查点续做、批量读写与精确编辑、Git 工具、后台作业与日志检索、外发密钥屏蔽、以及最近一次改动的快照撤销。可按白名单接入其他本机 MCP（例如 `chrome_devtools`）。
+功能包括：固定 HTTPS 入口（Tailscale Funnel / tunnl.gg 可选）、任务工作树与检查点续做、批量读写与精确编辑、Git 工具、后台作业与日志检索、外发密钥屏蔽。可按白名单接入其他本机 MCP（例如 `chrome_devtools`）。
 
 ## 工具一览
 
@@ -14,7 +14,7 @@ Gemini 可以通过此 MCP 操作 Windows 文件、调用本机开发工具和�
 | Git | `git_status`、`git_diff`、`git_log`、`git_blame`、`git_revert_file` |
 | 任务 | `list_projects`、`start_task`、`prepare_agent_task`、`get_task`、`resume_task`、`checkpoint_task`、`review_agent_task`、`finish_task`、`cancel_task` |
 | 命令与作业 | `run_bash`、`run_pwsh`、`start_job`、`send_job_input`、`job_status`、`list_jobs`、`read_job_output`、`search_job_output`、`stop_job` |
-| 安全与撤销 | `get_local_access`、`list_changes`、`undo_last_change` |
+| 权限 | `get_local_access` |
 | 自定义 MCP | `[[mcp]]` 白名单接入，工具名带 `name_` 前缀（示例：`chrome_devtools_*`） |
 
 ## Windows 桌面端固定接入
@@ -54,7 +54,7 @@ provider = 'tailscale'
 
 用项目运行 Python 执行 `python mcp_control.py doctor`，分别核对本机 MCP、原 HTTPS 接口及 OAuth 发现信息。诊断会验证实际 MCP 协议和工具，报告中不含地址密钥。
 
-可使用原 HTTPS 链接。要新增独立授权，在本机执行 `python mcp_control.py pair`，将输出的 `/mcp` 地址填入 Gemini 的自定义关联应用，客户端 ID 与密钥留空。授权页使用十分钟内的一次性配对码。`python mcp_control.py revoke` 撤销 所有 OAuth 配对。只有使用者主动运行配对命令时控制台才显示配对码。
+可使用原 HTTPS 链接。要新增独立授权，在本机执行 `python mcp_control.py pair`，将输出的 `/mcp` 地址填入 Gemini 的自定义关联应用，客户端 ID 与密钥留空。授权页使用十分钟内的一次性配对码。`python mcp_control.py revoke` 取消所有 OAuth 配对。只有使用者主动运行配对命令时控制台才显示配对码。
 
 ## 本机开发配置
 
@@ -67,10 +67,6 @@ provider = 'tailscale'
 ## 外发密钥屏蔽
 
 本机返回给 Gemini 的工具结果会自动经过脱敏中间件：OpenAI/Anthropic/Google/GitHub/AWS/Slack 等常见密钥、JWT、Bearer/Basic 认证头、`password=` 之类的赋值以及 PEM 私钥块会替换为 `[REDACTED:<类型>]`，再发送给模型。普通文本不会改动；需要查看原值时请直接在本机终端打开文件。
-
-## 撤销最近一次改动
-
-文件编辑、应用补丁、删除、移动、重命名、Git 还原以及后台命令执行前都会在系统临时目录 `%TEMP%/gemini-web-mcp-snapshots`（Windows 磁盘清理可自动回收）保存有界快照（单次最多 4000 文件 / 64 MiB）。调用 `list_changes` 查看最近一次可撤销的改动范围，调用 `undo_last_change` 将文件恢复到改动前状态并删除新建文件；每次撤销互不重复。快照自动清理：只保留最新 5 个范围、单范围最长 24 小时、总量不超过 256 MiB，超出时优先删除最旧的快照；服务启动时会清理崩溃遗留的孤立快照目录。
 
 ## 访问工作区外的本机文件
 
