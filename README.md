@@ -89,19 +89,6 @@ enabled = true
 
 可以在 Gemini 中选中 `@Gemini Web MCP`，发送「用 `load_local_attachment` 读取 `E:/生产图/示例.png`，告诉我图中内容」。这条路径由后台读取，不占用鼠标或窗口。
 
-## 撤销本机工具权限
-
-在本机编辑 `.local/access.toml`。选择要撤销的权限并将对应值设为 `false`。每个新工具调用会读取保存后的配置。
-
-```toml
-[access]
-file_read = true
-file_write = true
-commands = true
-```
-
-`get_local_access` 显示当前权限。已启动的命令可以用 `job_status` 查询、用 `stop_job` 停止。这些开关管理 MCP 工具的入口。已经获准运行的命令仍使用 Windows 用户自己的权限。
-
 ## 用任务组织开发
 
 开工时可用 `prepare_agent_task`，传入任务摘要和所选项目，一次取得任务 ID、工作树和 Git 状态。用同一个 `request_id` 重试可避免重复创建。已有任务可用 `task_id` 打开。项目规则用 `project_info` 读取，检查点用 `resume_task` 按需读取。
@@ -123,13 +110,6 @@ backend = 'E:/Projects/Backend'
 
 任务记录和隔离工作树保存在 `.local/agent-tasks`。命令以当前 Windows 用户身份运行，受 `.local/access.toml` 中的 `commands` 开关管理。
 
-## Chrome 网页接入
-
-1. 将压缩包解到 D 盘或 E 盘。安装 [Git for Windows](https://git-scm.com/install/windows)、[uv](https://docs.astral.sh/uv/getting-started/installation/) 和 [MCP SuperAssistant Chrome 扩展](https://chromewebstore.google.com/detail/mcp-superassistant/kngiafgkdnlkgmefdafaibkibegkcaef)。
-2. 双击 `start.cmd` 使用程序目录旁的 `workspace`，或运行 `start.cmd "D:\Projects\MyProject"` 指定目录。首次启动用 uv 取得 Python 3.14 和依赖。已有安装了依赖的 Python 可以通过 `GEMINI_MCP_PYTHON` 指定其完整路径。
-3. 在 Gemini 网页打开扩展侧栏，连接服务时选择 **Streamable HTTP**，输入启动窗口显示的 `MCP URL`。链接含本机访问密钥，只填入扩展设置。保持启动窗口和 Windows 用户桌面会话打开。
-4. 在新聊天中用扩展的 **Insert** 按钮附加 MCP Instructions，再发任务。可先让它列出工作目录，然后新建并读回 `check.txt`。
-
 ## 批量文件与作业回执
 
 - `read_files_batch` 一次读取多个 UTF-8 文件，可分别指定行范围。单项错误与其它结果一起返回。`replace_text_block` 默认预览唯一文本匹配及差异，设置 `preview=false` 后备份并提交。只有启用本机文件权限时才支持盘符绝对路径。
@@ -150,5 +130,3 @@ backend = 'E:/Projects/Backend'
 - 可直接运行 `python script.py` 或 `python -c "..."`。默认使用本机 MCP 所在的 Python 环境。
 - Gemini 可能按自己的工具权限显示确认。系统权限和本机命令开关仍然生效。
 - 后台服务固定使用 `18768`，可用 `stop-desktop.cmd` 停止。前台运行 `start.cmd` 时可按 `Ctrl+C` 停止。
-
-网页扩展来自 [MCP SuperAssistant](https://github.com/srbhptl39/MCP-SuperAssistant)。Gemini 网页和扩展版本会影响工具结果的传递方式。
